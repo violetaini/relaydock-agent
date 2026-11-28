@@ -2246,10 +2246,8 @@ func (c *Client) handleLimiterConfig(payload WSLimiterConfigPayload) {
 
 	if monitor := c.embeddedXray.GetSpeedMonitor(); monitor != nil {
 		monitor.SetLimiter(runtimeLimiter)
-		if len(payload.AutoSpeedRules) > 0 {
-			monitor.UpdateRules(payload.AutoSpeedRules)
-			log.Printf("[Agent] Updated auto speed rules: %d rules", len(payload.AutoSpeedRules))
-		}
+		monitor.UpdateTagRules(payload.InboundTag, payload.AutoSpeedRules)
+		log.Printf("[Agent] Updated auto speed rules for inbound %s: %d rules", payload.InboundTag, len(payload.AutoSpeedRules))
 	}
 
 	// 日志包含每个用户的限速值,便于线上排查"为什么限速不生效"——
@@ -2267,13 +2265,28 @@ func (c *Client) collectOnlineUsers() map[string][]string {
 	if c.embeddedXray == nil {
 		return nil
 	}
-	result := make(map[string][]string)
+	seen := make(map[string]map[string]struct{})
 	tags := c.embeddedXray.ListInbounds()
 	for _, tag := range tags {
 		users := c.embeddedXray.GetOnlineUsers(tag)
 		for email, ips := range users {
-			result[email] = ips
+			ipSet := seen[email]
+			if ipSet == nil {
+				ipSet = make(map[string]struct{}, len(ips))
+				seen[email] = ipSet
+			}
+			for _, ip := range ips {
+				ipSet[ip] = struct{}{}
+			}
 		}
+	}
+	result := make(map[string][]string, len(seen))
+	for email, ipSet := range seen {
+		ips := make([]string, 0, len(ipSet))
+		for ip := range ipSet {
+			ips = append(ips, ip)
+		}
+		result[email] = ips
 	}
 	return result
 }

@@ -7298,11 +7298,9 @@ func (h *ManageHandler) HandleLimiter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(req.AutoSpeedRules) > 0 {
-		if monitor := h.embeddedXray.GetSpeedMonitor(); monitor != nil {
-			monitor.UpdateRules(req.AutoSpeedRules)
-			monitor.SetLimiter(runtimeLimiter)
-		}
+	if monitor := h.embeddedXray.GetSpeedMonitor(); monitor != nil {
+		monitor.SetLimiter(runtimeLimiter)
+		monitor.UpdateTagRules(req.InboundTag, req.AutoSpeedRules)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})

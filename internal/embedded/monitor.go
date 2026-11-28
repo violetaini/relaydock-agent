@@ -2,6 +2,7 @@ package embedded
 
 import (
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,18 +23,22 @@ type userSpeedState struct {
 	sustainedStart time.Time
 	burstEvents    []time.Time
 	limitedUntil   time.Time
+	limitGen       uint64
+	restoreTimer   *time.Timer
 }
 
 type SpeedMonitor struct {
 	mu         sync.Mutex
-	rules      []AutoSpeedLimitRule
-	userState  map[string]*userSpeedState
-	userSpeeds map[string]int64 // email → Bytes/s
+	rules      []AutoSpeedLimitRule            // global fallback rules (legacy UpdateRules)
+	rulesByTag map[string][]AutoSpeedLimitRule // per-inbound tag rules (authoritative when present)
+	userState  map[string]*userSpeedState      // key: "tag\x00email" or email for global fallback
+	userSpeeds map[string]int64                // email → Bytes/s
 	limiter    *limiter.Limiter
 }
 
 func NewSpeedMonitor() *SpeedMonitor {
 	return &SpeedMonitor{
+		rulesByTag: make(map[string][]AutoSpeedLimitRule),
 		userState:  make(map[string]*userSpeedState),
 		userSpeeds: make(map[string]int64),
 	}
@@ -42,13 +47,59 @@ func NewSpeedMonitor() *SpeedMonitor {
 func (m *SpeedMonitor) SetLimiter(l *limiter.Limiter) {
 	m.mu.Lock()
 	m.limiter = l
+	if l != nil {
+		for tag, rules := range m.rulesByTag {
+			l.SetAutoSpeedRulesEnabled(tag, len(rules) > 0)
+		}
+	}
 	m.mu.Unlock()
 }
 
 func (m *SpeedMonitor) UpdateRules(rules []AutoSpeedLimitRule) {
+	copied := append([]AutoSpeedLimitRule(nil), rules...)
 	m.mu.Lock()
-	m.rules = rules
+	m.rules = copied
 	m.mu.Unlock()
+}
+
+// UpdateTagRules sets or clears the auto speed limit rules scoped to a specific inbound tag.
+// Passing an empty slice clears the rules for that tag and restores any active auto-limit on it.
+func (m *SpeedMonitor) UpdateTagRules(tag string, rules []AutoSpeedLimitRule) {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return
+	}
+	copied := append([]AutoSpeedLimitRule(nil), rules...)
+	m.mu.Lock()
+	l := m.limiter
+	var restoreEmails []string
+	if len(copied) == 0 {
+		delete(m.rulesByTag, tag)
+		prefix := tag + "\x00"
+		for key, st := range m.userState {
+			if strings.HasPrefix(key, prefix) {
+				if st.restoreTimer != nil {
+					st.restoreTimer.Stop()
+					st.restoreTimer = nil
+				}
+				st.limitGen++
+				delete(m.userState, key)
+				restoreEmails = append(restoreEmails, strings.TrimPrefix(key, prefix))
+			}
+		}
+	} else {
+		m.rulesByTag[tag] = copied
+	}
+	if l != nil {
+		l.SetAutoSpeedRulesEnabled(tag, len(copied) > 0)
+	}
+	m.mu.Unlock()
+
+	if l != nil {
+		for _, email := range restoreEmails {
+			l.SetUserSpeed(tag, email, 0)
+		}
+	}
 }
 
 func (m *SpeedMonitor) GetUserSpeeds() map[string]int64 {
@@ -84,48 +135,78 @@ func (m *SpeedMonitor) Evaluate(userDeltas map[string]int64, elapsed time.Durati
 		m.userSpeeds[email] = speed
 	}
 
-	if len(m.rules) == 0 || m.limiter == nil {
+	if m.limiter == nil || (len(m.rules) == 0 && len(m.rulesByTag) == 0) {
 		return
 	}
 
+	activeKeys := make(map[string]struct{})
 	for email, speed := range m.userSpeeds {
-		state := m.userState[email]
-		if state == nil {
-			state = &userSpeedState{}
-			m.userState[email] = state
-		}
-
-		if now.Before(state.limitedUntil) {
+		if len(m.rulesByTag) > 0 {
+			tags := m.limiter.TagsForEmail(email)
+			matchedTagRule := false
+			for _, tag := range tags {
+				tagRules := m.rulesByTag[tag]
+				if len(tagRules) == 0 {
+					continue
+				}
+				matchedTagRule = true
+				stateKey := tag + "\x00" + email
+				activeKeys[stateKey] = struct{}{}
+				m.evaluateRulesForTarget(stateKey, tag, email, tagRules, speed, now, elapsed)
+			}
+			if !matchedTagRule && len(m.rules) > 0 {
+				activeKeys[email] = struct{}{}
+				m.evaluateRulesForTarget(email, "", email, m.rules, speed, now, elapsed)
+			}
 			continue
 		}
 
-		for _, rule := range m.rules {
-			thresholdBytes := int64(rule.ThresholdMbps * 1000000 / 8)
-			exceeds := speed > thresholdBytes
-
-			switch rule.Type {
-			case "sustained":
-				m.evalSustained(email, state, rule, exceeds, now)
-			case "burst":
-				m.evalBurst(email, state, rule, exceeds, now, elapsed)
-			}
-
-			if now.Before(state.limitedUntil) {
-				break
-			}
-		}
+		activeKeys[email] = struct{}{}
+		m.evaluateRulesForTarget(email, "", email, m.rules, speed, now, elapsed)
 	}
 
-	for email, state := range m.userState {
-		if _, active := userDeltas[email]; !active {
+	for stateKey, state := range m.userState {
+		if _, active := activeKeys[stateKey]; !active {
 			if now.After(state.limitedUntil) {
-				delete(m.userState, email)
+				if state.restoreTimer != nil {
+					state.restoreTimer.Stop()
+					state.restoreTimer = nil
+				}
+				delete(m.userState, stateKey)
 			}
 		}
 	}
 }
 
-func (m *SpeedMonitor) evalSustained(email string, state *userSpeedState, rule AutoSpeedLimitRule, exceeds bool, now time.Time) {
+func (m *SpeedMonitor) evaluateRulesForTarget(stateKey, tag, email string, rules []AutoSpeedLimitRule, speed int64, now time.Time, elapsed time.Duration) {
+	state := m.userState[stateKey]
+	if state == nil {
+		state = &userSpeedState{}
+		m.userState[stateKey] = state
+	}
+
+	if now.Before(state.limitedUntil) {
+		return
+	}
+
+	for _, rule := range rules {
+		thresholdBytes := int64(rule.ThresholdMbps * 1000000 / 8)
+		exceeds := speed > thresholdBytes
+
+		switch rule.Type {
+		case "sustained":
+			m.evalSustained(stateKey, tag, email, state, rule, exceeds, now)
+		case "burst":
+			m.evalBurst(stateKey, tag, email, state, rule, exceeds, now, elapsed)
+		}
+
+		if now.Before(state.limitedUntil) {
+			break
+		}
+	}
+}
+
+func (m *SpeedMonitor) evalSustained(stateKey, tag, email string, state *userSpeedState, rule AutoSpeedLimitRule, exceeds bool, now time.Time) {
 	if !exceeds {
 		state.sustainedStart = time.Time{}
 		return
@@ -135,12 +216,12 @@ func (m *SpeedMonitor) evalSustained(email string, state *userSpeedState, rule A
 		return
 	}
 	if now.Sub(state.sustainedStart).Seconds() >= float64(rule.SustainedSeconds) {
-		m.applyLimit(email, state, rule, now)
+		m.applyLimit(stateKey, tag, email, state, rule, now)
 		state.sustainedStart = time.Time{}
 	}
 }
 
-func (m *SpeedMonitor) evalBurst(email string, state *userSpeedState, rule AutoSpeedLimitRule, exceeds bool, now time.Time, elapsed time.Duration) {
+func (m *SpeedMonitor) evalBurst(stateKey, tag, email string, state *userSpeedState, rule AutoSpeedLimitRule, exceeds bool, now time.Time, elapsed time.Duration) {
 	window := time.Duration(rule.WindowSeconds) * time.Second
 	minDuration := time.Duration(rule.SustainedSeconds) * time.Second
 
@@ -165,34 +246,63 @@ func (m *SpeedMonitor) evalBurst(email string, state *userSpeedState, rule AutoS
 	}
 
 	if len(state.burstEvents) >= rule.BurstCount {
-		m.applyLimit(email, state, rule, now)
+		m.applyLimit(stateKey, tag, email, state, rule, now)
 		state.burstEvents = nil
 		state.sustainedStart = time.Time{}
 	}
 }
 
-func (m *SpeedMonitor) applyLimit(email string, state *userSpeedState, rule AutoSpeedLimitRule, now time.Time) {
+func (m *SpeedMonitor) applyLimit(stateKey, tag, email string, state *userSpeedState, rule AutoSpeedLimitRule, now time.Time) {
 	limitBytes := uint64(rule.LimitMbps * 1000000 / 8)
 	duration := time.Duration(rule.LimitDuration) * time.Second
 	state.limitedUntil = now.Add(duration)
+	state.limitGen++
+	gen := state.limitGen
+	if state.restoreTimer != nil {
+		state.restoreTimer.Stop()
+		state.restoreTimer = nil
+	}
 
 	l := m.limiter
-	l.InboundInfo.Range(func(key, _ interface{}) bool {
-		tag := key.(string)
-		l.SetUserSpeed(tag, email, limitBytes)
-		return true
-	})
-
-	log.Printf("[AutoLimit] User %s limited to %.0f Mbps for %ds (rule: %s, threshold: %.0f Mbps)",
-		email, rule.LimitMbps, rule.LimitDuration, rule.Type, rule.ThresholdMbps)
-
-	emailCopy := email
-	time.AfterFunc(duration, func() {
+	applyTag := func(targetSpeed uint64) {
+		if tag != "" {
+			l.SetUserSpeed(tag, email, targetSpeed)
+			return
+		}
 		l.InboundInfo.Range(func(key, _ interface{}) bool {
-			tag := key.(string)
-			l.SetUserSpeed(tag, emailCopy, 0)
+			t := key.(string)
+			l.SetUserSpeed(t, email, targetSpeed)
 			return true
 		})
-		log.Printf("[AutoLimit] User %s speed limit restored", emailCopy)
+	}
+	applyTag(limitBytes)
+
+	log.Printf("[AutoLimit] User %s (tag=%s) limited to %.0f Mbps for %ds (rule: %s, threshold: %.0f Mbps)",
+		email, tag, rule.LimitMbps, rule.LimitDuration, rule.Type, rule.ThresholdMbps)
+
+	emailCopy := email
+	tagCopy := tag
+	stateKeyCopy := stateKey
+	state.restoreTimer = time.AfterFunc(duration, func() {
+		m.mu.Lock()
+		cur := m.userState[stateKeyCopy]
+		stillCurrent := cur != nil && cur.limitGen == gen
+		if stillCurrent {
+			cur.restoreTimer = nil
+		}
+		m.mu.Unlock()
+		if !stillCurrent {
+			return
+		}
+		if tagCopy != "" {
+			l.SetUserSpeed(tagCopy, emailCopy, 0)
+		} else {
+			l.InboundInfo.Range(func(key, _ interface{}) bool {
+				t := key.(string)
+				l.SetUserSpeed(t, emailCopy, 0)
+				return true
+			})
+		}
+		log.Printf("[AutoLimit] User %s (tag=%s) speed limit restored", emailCopy, tagCopy)
 	})
 }

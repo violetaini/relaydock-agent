@@ -180,3 +180,115 @@ func TestInboundSharedBucketDoesNotReplaceAuthenticatedUserBucket(t *testing.T) 
 		t.Fatalf("user rate=%d want %d", got, 512<<10)
 	}
 }
+
+func TestSamePortMultiUserAndConcurrentConnectionsShareExactBucket(t *testing.T) {
+	l := New()
+	const tag = "port-443"
+	l.AddInboundLimiter(tag, 0, []UserInfo{
+		{UID: 1, Email: "alice__port-443", SpeedLimit: 250000},
+		{UID: 2, Email: "bob__port-443", SpeedLimit: 1250000},
+		{UID: 3, Email: "carol__port-443", SpeedLimit: 0},
+	})
+
+	aliceConn1, has1, rej1 := l.GetUserBucket(tag, "alice__port-443", "192.0.2.10")
+	aliceConn2, has2, rej2 := l.GetUserBucket(tag, "alice__port-443", "192.0.2.11")
+	bobConn1, hasBob, rejBob := l.GetUserBucket(tag, "bob__port-443", "192.0.2.12")
+	carolConn1, hasCarol, rejCarol := l.GetUserBucket(tag, "carol__port-443", "192.0.2.13")
+
+	if rej1 || rej2 || rejBob || rejCarol || !has1 || !has2 || !hasBob || !hasCarol {
+		t.Fatalf("unexpected reject/hasLimit flags")
+	}
+	if aliceConn1 != aliceConn2 {
+		t.Fatal("multiple connections from the same user on the same port must share one bucket")
+	}
+	if aliceConn1 == bobConn1 || aliceConn1 == carolConn1 || bobConn1 == carolConn1 {
+		t.Fatal("different users on the same port must not share buckets")
+	}
+	if got := int(aliceConn1.Limit()); got != 250000 {
+		t.Fatalf("alice limit=%d want 250000", got)
+	}
+	if got := int(bobConn1.Limit()); got != 1250000 {
+		t.Fatalf("bob limit=%d want 1250000", got)
+	}
+	if got := float64(carolConn1.Limit()); got < 1e18 {
+		t.Fatalf("carol expected unlimited bucket, got %v", got)
+	}
+}
+
+func TestSameUserDifferentPortsHaveIndependentLimits(t *testing.T) {
+	l := New()
+	const email = "alice"
+	const tag443 = "port-443"
+	const tag8443 = "port-8443"
+
+	l.AddInboundLimiter(tag443, 0, []UserInfo{{UID: 1, Email: email, SpeedLimit: 250000}})
+	l.AddInboundLimiter(tag8443, 0, []UserInfo{{UID: 1, Email: email, SpeedLimit: 1000000}})
+
+	b443, _, _ := l.GetUserBucket(tag443, email, "198.51.100.1")
+	b8443, _, _ := l.GetUserBucket(tag8443, email, "198.51.100.1")
+	if b443 == b8443 {
+		t.Fatal("different ports for the same email must have separate buckets")
+	}
+	if int(b443.Limit()) != 250000 || int(b8443.Limit()) != 1000000 {
+		t.Fatalf("unexpected port limits: b443=%v b8443=%v", b443.Limit(), b8443.Limit())
+	}
+
+	// Auto-speed throttling tag443 must not touch tag8443 or keep tag8443's idle bucket forever.
+	l.SetUserSpeed(tag443, email, 100000)
+	if int(b443.Limit()) != 100000 {
+		t.Fatalf("b443 auto limit=%v want 100000", b443.Limit())
+	}
+	if int(b8443.Limit()) != 1000000 {
+		t.Fatalf("b8443 leaked tag443 auto limit: %v", b8443.Limit())
+	}
+
+	// Two OnlineIP sweep cycles make buckets idle: only tag443 is auto-limited and retained.
+	l.GetOnlineUsers(tag443)
+	l.GetOnlineUsers(tag443)
+	l.GetOnlineUsers(tag8443)
+	l.GetOnlineUsers(tag8443)
+	if _, ok := bucketOf(l, tag443, email); !ok {
+		t.Fatal("tag443 auto-limited bucket should survive idle sweep")
+	}
+	if _, ok := bucketOf(l, tag8443, email); ok {
+		t.Fatal("tag8443 idle non-auto-limited bucket should have been cleaned up")
+	}
+}
+
+func TestSyncInboundLimiterPreservesActiveAutoLimitAndTakesStrictest(t *testing.T) {
+	l := New()
+	const tag = "in-443"
+	const email = "alice__in-443"
+	l.AddInboundLimiter(tag, 0, []UserInfo{{UID: 1, Email: email, SpeedLimit: 0}})
+
+	b, _, _ := l.GetUserBucket(tag, email, "192.0.2.50")
+	l.SetUserSpeed(tag, email, 200000)
+	if int(b.Limit()) != 200000 {
+		t.Fatalf("auto limit=%v want 200000", b.Limit())
+	}
+
+	// Sync with static=0 must keep auto=200000.
+	l.SyncInboundLimiterWithSharedLimit(tag, 0, false, []UserInfo{{UID: 1, Email: email, SpeedLimit: 0}})
+	if int(b.Limit()) != 200000 {
+		t.Fatalf("sync with 0 clobbered auto limit: %v", b.Limit())
+	}
+
+	// Sync with static=500000 (> auto=200000) must keep stricter auto=200000.
+	l.SyncInboundLimiterWithSharedLimit(tag, 0, false, []UserInfo{{UID: 1, Email: email, SpeedLimit: 500000}})
+	if int(b.Limit()) != 200000 {
+		t.Fatalf("sync with 500000 overrode stricter auto limit: %v", b.Limit())
+	}
+
+	// Sync with static=100000 (< auto=200000) must tighten to 100000.
+	l.SyncInboundLimiterWithSharedLimit(tag, 0, false, []UserInfo{{UID: 1, Email: email, SpeedLimit: 100000}})
+	if int(b.Limit()) != 100000 {
+		t.Fatalf("sync with 100000 did not tighten limit: %v", b.Limit())
+	}
+
+	// Raise static to 500000 while auto=200000 still holds, then clear auto -> restores 500000.
+	l.SyncInboundLimiterWithSharedLimit(tag, 0, false, []UserInfo{{UID: 1, Email: email, SpeedLimit: 500000}})
+	l.SetUserSpeed(tag, email, 0)
+	if int(b.Limit()) != 500000 {
+		t.Fatalf("restored limit=%v want 500000", b.Limit())
+	}
+}

@@ -147,16 +147,17 @@ func interruptAndCloseLink(link *transport.Link) {
 	}
 }
 
-func (d *Dispatcher) limitAnonymousDispatchLink(tag string, link *transport.Link) {
+func (d *Dispatcher) limitAnonymousDispatchLink(tag string, link *transport.Link) bool {
 	if d.Limiter == nil || link == nil {
-		return
+		return false
 	}
 	bucket, enabled := d.Limiter.GetInboundSharedBucket(tag)
 	if !enabled {
-		return
+		return false
 	}
 	link.Reader = d.Limiter.RateReader(link.Reader, bucket)
 	link.Writer = d.Limiter.RateWriter(link.Writer, bucket)
+	return true
 }
 
 func init() {
@@ -375,39 +376,52 @@ func (d *Dispatcher) Dispatch(ctx context.Context, destination net.Destination) 
 	return inbound, nil
 }
 
+func (d *Dispatcher) applyInboundLinkLimits(ctx context.Context, si *session.Inbound, outbound *transport.Link) error {
+	if si == nil {
+		return nil
+	}
+	user, err := d.resolveInboundUser(si)
+	if err != nil {
+		interruptAndCloseLink(outbound)
+		return err
+	}
+	// 连接数限制:DispatchLink 是 VLESS 等的真实数据路径(不经 getLink),必须在这里也做满额拒绝,
+	// 否则限制形同虚设(历史 device_limit 同样只挂在 getLink,对 DispatchLink 路径无效)。
+	if user != nil && len(user.Email) > 0 && d.Limiter != nil {
+		if ok, group := d.Limiter.AcquireConn(si.Tag, user.Email); !ok {
+			errors.LogWarning(ctx, "connection limit reached: ", user.Email)
+			common.Interrupt(outbound.Reader)
+			common.Close(outbound.Writer)
+			return errors.New("connection limit reached: ", user.Email)
+		} else if group != "" {
+			context.AfterFunc(ctx, func() { d.Limiter.ReleaseConn(group) })
+		}
+		if bucket, hasLimit, reject := d.Limiter.GetUserBucket(si.Tag, user.Email, inboundSourceHostIP(si)); reject {
+			common.Interrupt(outbound.Reader)
+			common.Close(outbound.Writer)
+			return errors.New("user access denied: ", user.Email)
+		} else if hasLimit {
+			outbound.Reader = d.Limiter.RateReader(outbound.Reader, bucket)
+			outbound.Writer = d.Limiter.RateWriter(outbound.Writer, bucket)
+			if d.Limiter.ShouldDisableSplice(si.Tag, bucket) {
+				si.CanSpliceCopy = 3
+			}
+		}
+	} else if d.Limiter != nil {
+		if d.limitAnonymousDispatchLink(si.Tag, outbound) {
+			si.CanSpliceCopy = 3
+		}
+	}
+	return nil
+}
+
 func (d *Dispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
 	si := session.InboundFromContext(ctx)
-	if si != nil {
-		user, err := d.resolveInboundUser(si)
-		if err != nil {
-			interruptAndCloseLink(outbound)
-			return err
-		}
-		// 连接数限制:DispatchLink 是 VLESS 等的真实数据路径(不经 getLink),必须在这里也做满额拒绝,
-		// 否则限制形同虚设(历史 device_limit 同样只挂在 getLink,对 DispatchLink 路径无效)。
-		if user != nil && len(user.Email) > 0 && d.Limiter != nil {
-			if ok, group := d.Limiter.AcquireConn(si.Tag, user.Email); !ok {
-				errors.LogWarning(ctx, "connection limit reached: ", user.Email)
-				common.Interrupt(outbound.Reader)
-				common.Close(outbound.Writer)
-				return errors.New("connection limit reached: ", user.Email)
-			} else if group != "" {
-				context.AfterFunc(ctx, func() { d.Limiter.ReleaseConn(group) })
-			}
-			if bucket, hasLimit, reject := d.Limiter.GetUserBucket(si.Tag, user.Email, inboundSourceHostIP(si)); reject {
-				common.Interrupt(outbound.Reader)
-				common.Close(outbound.Writer)
-				return errors.New("user access denied: ", user.Email)
-			} else if hasLimit {
-				outbound.Reader = d.Limiter.RateReader(outbound.Reader, bucket)
-				outbound.Writer = d.Limiter.RateWriter(outbound.Writer, bucket)
-			}
-		} else if d.Limiter != nil {
-			d.limitAnonymousDispatchLink(si.Tag, outbound)
-		}
+	if err := d.applyInboundLinkLimits(ctx, si, outbound); err != nil {
+		return err
 	}
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {

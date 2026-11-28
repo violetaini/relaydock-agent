@@ -201,10 +201,90 @@ func (l *Limiter) ConnCountSnapshot() map[string]int64 {
 
 type Limiter struct {
 	InboundInfo *sync.Map // key: tag -> *InboundInfo
-	// autoLimited 标记"当前正被自动限速(SetUserSpeed 临时覆盖)的 email"。
-	// GetOnlineUsers 的空闲 bucket 清理 与 UpdateInboundLimiter 的 limit==0 处理都必须跳过这些 email,
-	// 否则会把 auto 限速正在用的同一个 bucket 删掉/重置,导致新连接 GetUserBucket 新建无限 bucket → 限速形同虚设。
-	autoLimited sync.Map // key: email -> struct{}
+	// autoLimited 记录当前正被自动限速(SetUserSpeed 临时覆盖)的 "tag|email" -> uint64(bytes/s)。
+	// GetOnlineUsers 的空闲 bucket 清理、UpdateInboundLimiter/SyncInboundLimiter 与 GetUserBucket 都必须尊重它,
+	// 否则会把 auto 限速正在用的 bucket 删掉或重置成无限,导致不同连接/不同端口出现绕过。
+	autoLimited sync.Map // key: "tag|email" -> uint64
+	autoRules   sync.Map // key: tag -> bool
+}
+
+func autoLimitKey(tag, email string) string {
+	return tag + "|" + email
+}
+
+func (l *Limiter) getAutoLimit(tag, email string) uint64 {
+	if v, ok := l.autoLimited.Load(autoLimitKey(tag, email)); ok {
+		if rateBytes, ok := v.(uint64); ok && rateBytes > 0 {
+			return rateBytes
+		}
+	}
+	return 0
+}
+
+// SetAutoSpeedRulesEnabled records whether an inbound tag has active auto speed rules.
+func (l *Limiter) SetAutoSpeedRulesEnabled(tag string, enabled bool) {
+	if enabled {
+		l.autoRules.Store(tag, true)
+		return
+	}
+	l.autoRules.Delete(tag)
+}
+
+// HasAutoSpeedRules reports whether an inbound tag has active auto speed rules.
+func (l *Limiter) HasAutoSpeedRules(tag string) bool {
+	if v, ok := l.autoRules.Load(tag); ok {
+		enabled, _ := v.(bool)
+		return enabled
+	}
+	return false
+}
+
+// ShouldDisableSplice reports whether kernel splice copy must be disabled on this link
+// so RateReader/RateWriter can enforce current or dynamic (AutoSpeed) limits.
+func (l *Limiter) ShouldDisableSplice(tag string, bucket *rate.Limiter) bool {
+	if bucket != nil {
+		lim := bucket.Limit()
+		if lim < rate.Limit(math.MaxFloat64) && lim != rate.Inf {
+			return true
+		}
+	}
+	return l.HasAutoSpeedRules(tag)
+}
+
+// HasUserInInbound reports whether email is registered (in UserInfo or BucketHub) on tag.
+func (l *Limiter) HasUserInInbound(tag, email string) bool {
+	value, ok := l.InboundInfo.Load(tag)
+	if !ok {
+		return false
+	}
+	info := value.(*InboundInfo)
+	if _, exists := info.BucketHub.Load(email); exists {
+		return true
+	}
+	found := false
+	expectedPrefix := fmt.Sprintf("%s|%s|", tag, email)
+	info.UserInfo.Range(func(k, _ interface{}) bool {
+		key := k.(string)
+		if len(key) >= len(expectedPrefix) && key[:len(expectedPrefix)] == expectedPrefix {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+// TagsForEmail returns all inbound tags that contain email (sorted).
+func (l *Limiter) TagsForEmail(email string) []string {
+	var tags []string
+	l.InboundInfo.Range(func(key, _ interface{}) bool {
+		tag := key.(string)
+		if l.HasUserInInbound(tag, email) {
+			tags = append(tags, tag)
+		}
+		return true
+	})
+	return tags
 }
 
 func New() *Limiter {
@@ -293,9 +373,11 @@ func (l *Limiter) SyncInboundLimiterWithSharedLimit(tag string, nodeSpeedLimit u
 	l.InboundInfo.Store(tag, info)
 
 	// 把新速率写进存量桶,存量连接立刻感知。
-	// limit==0(无限制)不动:同 UpdateInboundLimiter 的说明 —— 删桶或原地置无限
-	// 都会破坏正在生效的自动限速。空闲桶由 GetOnlineUsers 统一回收。
+	// 若用户正被 auto 限速覆盖,取 static 與 auto 的較小值(minPositive),避免同步刷新覆蓋自動限速。
 	for _, u := range users {
+		if u.Denied {
+			l.autoLimited.Delete(autoLimitKey(tag, u.Email))
+		}
 		if bucket, ok := info.BucketHub.Load(u.Email); ok {
 			b := bucket.(*rate.Limiter)
 			if u.Denied {
@@ -305,14 +387,8 @@ func (l *Limiter) SyncInboundLimiterWithSharedLimit(tag string, nodeSpeedLimit u
 				b.SetBurst(0)
 				continue
 			}
-			limit := determineRate(nodeSpeedLimit, u.SpeedLimit)
-			if limit > 0 {
-				b.SetLimit(rate.Limit(limit))
-				b.SetBurst(calcBurst(limit))
-			} else {
-				b.SetLimit(rate.Limit(math.MaxFloat64))
-				b.SetBurst(math.MaxInt)
-			}
+			limit := determineRate(determineRate(nodeSpeedLimit, u.SpeedLimit), l.getAutoLimit(tag, u.Email))
+			setLimiterRate(b, limit)
 		}
 	}
 }
@@ -360,6 +436,7 @@ func (l *Limiter) UpdateInboundLimiter(tag string, users []UserInfo) {
 		key := fmt.Sprintf("%s|%s|%d", tag, u.Email, u.UID)
 		info.UserInfo.Store(key, u)
 		if u.Denied {
+			l.autoLimited.Delete(autoLimitKey(tag, u.Email))
 			if bucket, ok := info.BucketHub.Load(u.Email); ok {
 				b := bucket.(*rate.Limiter)
 				b.SetLimit(0)
@@ -367,19 +444,12 @@ func (l *Limiter) UpdateInboundLimiter(tag string, users []UserInfo) {
 			}
 			continue
 		}
-		limit := determineRate(info.NodeSpeedLimit, u.SpeedLimit)
+		limit := determineRate(determineRate(info.NodeSpeedLimit, u.SpeedLimit), l.getAutoLimit(tag, u.Email))
 		// BucketHub 以 email 为 key(与 GetUserBucket 存的一致),不能用组合 key,否则 Load 永远 miss。
-		if limit > 0 {
-			if bucket, ok := info.BucketHub.Load(u.Email); ok {
-				limiter := bucket.(*rate.Limiter)
-				limiter.SetLimit(rate.Limit(limit))
-				limiter.SetBurst(calcBurst(limit))
-			}
+		// 若静态和 auto 均已解除(limit==0),也必须在原 bucket 上恢复无限,否则存量连接会永远被旧速度卡死。
+		if bucket, ok := info.BucketHub.Load(u.Email); ok {
+			setLimiterRate(bucket.(*rate.Limiter), limit)
 		}
-		// 静态限速为 0(无限制):**什么都不做**。
-		// 既不能 Delete(b3b803a 的回归:删掉后存量连接持有的旧 bucket 与 SetUserSpeed 新建的 bucket 脱钩,
-		// 自动限速对存量连接失效),也不能原地置无限(会撤销正在生效的 auto 限速)。
-		// 空闲 bucket 统一由 GetOnlineUsers 清理,且那里会跳过正被 auto 限速的 email。
 	}
 }
 
@@ -431,7 +501,7 @@ func (l *Limiter) GetUserBucket(tag string, email string, ip string) (limiter *r
 	em.mu.Unlock()
 
 	// Speed limit
-	limit := determineRate(nodeLimit, userLimit)
+	limit := determineRate(determineRate(nodeLimit, userLimit), l.getAutoLimit(tag, email))
 	if limit > 0 {
 		newLimiter := rate.NewLimiter(rate.Limit(limit), calcBurst(limit))
 		if v, loaded := info.BucketHub.LoadOrStore(email, newLimiter); loaded {
@@ -440,8 +510,8 @@ func (l *Limiter) GetUserBucket(tag string, email string, ip string) (limiter *r
 		return newLimiter, true, false
 	}
 
-	// No static limit — create an unlimited bucket so auto speed limit can
-	// dynamically throttle existing connections via SetUserSpeed.
+	// No static or auto limit — create an unlimited bucket so auto speed limit or live sync
+	// can dynamically throttle existing connections in place.
 	unlimited := rate.NewLimiter(rate.Limit(math.MaxFloat64), math.MaxInt)
 	if v, loaded := info.BucketHub.LoadOrStore(email, unlimited); loaded {
 		return v.(*rate.Limiter), true, false
@@ -468,14 +538,13 @@ func (l *Limiter) GetOnlineUsers(tag string) map[string][]string {
 	result := make(map[string][]string)
 
 	// Clean up stale buckets(本周期没有活跃 IP 的 email)。
-	// 跳过正被 auto 限速的 email:它的 bucket 正被 SetUserSpeed 临时限速,删了之后新连接 GetUserBucket
-	// 会新建无限 bucket → auto 限速对新连接/重连失效(限速看起来"没用")。
+	// 按 (tag, email) 跳过正被 auto 限速的表项:防止不同端口误保留或清错。
 	info.BucketHub.Range(func(key, _ interface{}) bool {
 		email := key.(string)
 		if _, exists := info.UserOnlineIP.Load(email); exists {
 			return true
 		}
-		if _, auto := l.autoLimited.Load(email); auto {
+		if l.getAutoLimit(tag, email) > 0 {
 			return true
 		}
 		info.BucketHub.Delete(email)
@@ -538,30 +607,25 @@ func (l *Limiter) SetUserSpeed(tag, email string, speedLimit uint64) {
 		return
 	}
 	if speedLimit > 0 {
-		// 标记该 email 正被 auto 限速,GetOnlineUsers/UpdateInboundLimiter 清理时跳过,防止 bucket 被删/重置。
-		l.autoLimited.Store(email, struct{}{})
+		// 按 (tag, email) 记录生效中的 auto 限速速率,避免 GetOnlineUsers/UpdateInboundLimiter/SyncInboundLimiter 抹掉它。
+		l.autoLimited.Store(autoLimitKey(tag, email), speedLimit)
+		effectiveLimit := determineRate(l.getUserStaticLimit(info, tag, email), speedLimit)
 		if v, ok := info.BucketHub.Load(email); ok {
 			lim := v.(*rate.Limiter)
-			lim.SetLimit(rate.Limit(speedLimit))
-			lim.SetBurst(calcBurst(speedLimit))
+			setLimiterRate(lim, effectiveLimit)
 		} else {
-			info.BucketHub.Store(email, rate.NewLimiter(rate.Limit(speedLimit), calcBurst(speedLimit)))
+			lim := rate.NewLimiter(rate.Limit(math.MaxFloat64), math.MaxInt)
+			setLimiterRate(lim, effectiveLimit)
+			info.BucketHub.Store(email, lim)
 		}
 	} else {
-		// 解除 auto 限速标记,后续空闲时允许 GetOnlineUsers 清理。
-		l.autoLimited.Delete(email)
+		// 解除该 tag 上该 email 的 auto 限速标记,后续空闲时允许 GetOnlineUsers 清理。
+		l.autoLimited.Delete(autoLimitKey(tag, email))
 		// Restore to original rate — modify the existing bucket in place
 		// so existing connections (holding a reference) are also restored.
 		origLimit := l.getUserStaticLimit(info, tag, email)
 		if v, ok := info.BucketHub.Load(email); ok {
-			lim := v.(*rate.Limiter)
-			if origLimit > 0 {
-				lim.SetLimit(rate.Limit(origLimit))
-				lim.SetBurst(calcBurst(origLimit))
-			} else {
-				lim.SetLimit(rate.Limit(math.MaxFloat64))
-				lim.SetBurst(math.MaxInt)
-			}
+			setLimiterRate(v.(*rate.Limiter), origLimit)
 		}
 	}
 }

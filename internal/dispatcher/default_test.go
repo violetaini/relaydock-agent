@@ -287,3 +287,87 @@ func TestAnonymousInboundRequiresExplicitSharedLimitOptIn(t *testing.T) {
 		t.Fatal("legacy anonymous inbound was limited without explicit opt-in")
 	}
 }
+
+func TestDispatchLinkDisablesVisionSpliceWhenRateOrAutoSpeedActive(t *testing.T) {
+	l := limiter.New()
+	d := &Dispatcher{Limiter: l}
+
+	const tagLimited = "vless-vision-limited"
+	const tagAuto = "vless-vision-auto"
+	const tagUnlimited = "vless-vision-unlimited"
+	const tagForward = "forward-shared"
+
+	l.AddInboundLimiter(tagLimited, 0, []limiter.UserInfo{{UID: 1, Email: "alice__limited", SpeedLimit: 500000}})
+	l.AddInboundLimiter(tagAuto, 0, []limiter.UserInfo{{UID: 2, Email: "alice__auto", SpeedLimit: 0}})
+	l.SetAutoSpeedRulesEnabled(tagAuto, true)
+	l.AddInboundLimiter(tagUnlimited, 0, []limiter.UserInfo{{UID: 3, Email: "alice__unlimited", SpeedLimit: 0}})
+	l.AddInboundLimiterWithSharedLimit(tagForward, 500000, true, nil)
+
+	// Static finite user limit -> CanSpliceCopy must be forced to 3 (no kernel splice bypass).
+	siLimited := &session.Inbound{
+		Tag:           tagLimited,
+		CanSpliceCopy: 2,
+		User:          &protocol.MemoryUser{Email: "alice__limited"},
+		Source:        net.TCPDestination(net.ParseAddress("192.0.2.1"), 10001),
+	}
+	linkLimited := &transport.Link{Reader: &dispatcherTestReader{}, Writer: &dispatcherTestWriter{}}
+	if err := d.applyInboundLinkLimits(context.Background(), siLimited, linkLimited); err != nil {
+		t.Fatalf("applyInboundLinkLimits limited: %v", err)
+	}
+	if _, ok := linkLimited.Writer.(*limiter.RateWriter); !ok {
+		t.Fatalf("expected RateWriter for limited user, got %T", linkLimited.Writer)
+	}
+	if siLimited.CanSpliceCopy != 3 {
+		t.Fatalf("static-limited Vision CanSpliceCopy=%d want 3", siLimited.CanSpliceCopy)
+	}
+
+	// Unlimited user with active AutoSpeed rules on tag -> CanSpliceCopy must also be forced to 3.
+	siAuto := &session.Inbound{
+		Tag:           tagAuto,
+		CanSpliceCopy: 2,
+		User:          &protocol.MemoryUser{Email: "alice__auto"},
+		Source:        net.TCPDestination(net.ParseAddress("192.0.2.2"), 10002),
+	}
+	if err := d.applyInboundLinkLimits(context.Background(), siAuto, &transport.Link{
+		Reader: &dispatcherTestReader{},
+		Writer: &dispatcherTestWriter{},
+	}); err != nil {
+		t.Fatalf("applyInboundLinkLimits auto: %v", err)
+	}
+	if siAuto.CanSpliceCopy != 3 {
+		t.Fatalf("auto-speed-enabled Vision CanSpliceCopy=%d want 3", siAuto.CanSpliceCopy)
+	}
+
+	// Unlimited user without AutoSpeed rules keeps CanSpliceCopy = 2.
+	siUnlimited := &session.Inbound{
+		Tag:           tagUnlimited,
+		CanSpliceCopy: 2,
+		User:          &protocol.MemoryUser{Email: "alice__unlimited"},
+		Source:        net.TCPDestination(net.ParseAddress("192.0.2.3"), 10003),
+	}
+	if err := d.applyInboundLinkLimits(context.Background(), siUnlimited, &transport.Link{
+		Reader: &dispatcherTestReader{},
+		Writer: &dispatcherTestWriter{},
+	}); err != nil {
+		t.Fatalf("applyInboundLinkLimits unlimited: %v", err)
+	}
+	if siUnlimited.CanSpliceCopy != 2 {
+		t.Fatalf("unlimited Vision without auto rules changed CanSpliceCopy=%d want 2", siUnlimited.CanSpliceCopy)
+	}
+
+	// Anonymous forwarding shared limit also disables splice.
+	siForward := &session.Inbound{
+		Tag:           tagForward,
+		CanSpliceCopy: 2,
+		Source:        net.TCPDestination(net.ParseAddress("192.0.2.4"), 10004),
+	}
+	if err := d.applyInboundLinkLimits(context.Background(), siForward, &transport.Link{
+		Reader: &dispatcherTestReader{},
+		Writer: &dispatcherTestWriter{},
+	}); err != nil {
+		t.Fatalf("applyInboundLinkLimits forward: %v", err)
+	}
+	if siForward.CanSpliceCopy != 3 {
+		t.Fatalf("forwarding shared limit CanSpliceCopy=%d want 3", siForward.CanSpliceCopy)
+	}
+}
