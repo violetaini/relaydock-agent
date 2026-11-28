@@ -296,7 +296,7 @@ func (h *WarpHandler) auth(r *http.Request) bool {
 	token := r.Header.Get(constants.HeaderAuthorization)
 	const prefix = "Bearer "
 	if len(token) > len(prefix) && token[:len(prefix)] == prefix {
-		return token[len(prefix):] == h.configToken
+		return constantTimeTokenEqual(token[len(prefix):], h.configToken)
 	}
 	return false
 }

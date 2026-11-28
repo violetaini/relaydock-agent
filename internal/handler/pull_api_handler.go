@@ -99,5 +99,5 @@ func (h *APIHandler) authenticate(r *http.Request) bool {
 	}
 
 	token, ok := strings.CutPrefix(r.Header.Get(constants.HeaderAuthorization), constants.BearerPrefix)
-	return ok && token == h.configToken
+	return ok && constantTimeTokenEqual(token, h.configToken)
 }

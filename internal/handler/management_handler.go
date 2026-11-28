@@ -933,7 +933,7 @@ func (h *ManageHandler) authenticate(r *http.Request) bool {
 	}
 
 	token, ok := strings.CutPrefix(r.Header.Get(constants.HeaderAuthorization), constants.BearerPrefix)
-	return ok && token == h.configToken
+	return ok && constantTimeTokenEqual(token, h.configToken)
 }
 
 // 输出 JSON 响应。
@@ -2644,10 +2644,16 @@ func (h *ManageHandler) saveNginxConfigFile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	var backupPath string
+	var backupContent []byte
+	hasBackup := false
 	if _, err := os.Stat(req.Path); err == nil {
-		backupPath := req.Path + ".bak." + time.Now().Format("20060102150405")
+		backupPath = req.Path + ".bak." + time.Now().Format("20060102150405")
 		if content, err := os.ReadFile(req.Path); err == nil {
-			os.WriteFile(backupPath, content, 0644)
+			backupContent = content
+			if werr := os.WriteFile(backupPath, content, 0644); werr == nil {
+				hasBackup = true
+			}
 		}
 	}
 
@@ -2665,9 +2671,8 @@ func (h *ManageHandler) saveNginxConfigFile(w http.ResponseWriter, r *http.Reque
 	cmd := exec.Command("nginx", "-t")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		backupPath := req.Path + ".bak." + time.Now().Format("20060102150405")[:14]
-		if backup, err := os.ReadFile(backupPath); err == nil {
-			os.WriteFile(req.Path, backup, 0644)
+		if hasBackup {
+			_ = os.WriteFile(req.Path, backupContent, 0644)
 		}
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid nginx config: %s", string(output)))
 		return
@@ -3769,6 +3774,10 @@ func (h *ManageHandler) manageInboundClient(w http.ResponseWriter, ctx context.C
 
 	switch action {
 	case "add-client":
+		if isShadowsocks2022ChaChaInbound(protocol, settings) {
+			writeError(w, http.StatusBadRequest, "Shadowsocks 2022 ChaCha20 requires a dedicated inbound with one key")
+			return
+		}
 		// 幂等:配置无须重写，但仍可尝试把已持久化的定义热同步到
 		// 已运行的 Xray。失败只返回 deferred，不改变核心生命周期。
 		for _, c := range arr {
@@ -5063,6 +5072,9 @@ func applyAddClientToConfig(config map[string]interface{}, tag string, client ma
 			settings = map[string]interface{}{}
 			m["settings"] = settings
 		}
+		if isShadowsocks2022ChaChaInbound(protocol, settings) {
+			return nil, false, fmt.Errorf("inbound %s: Shadowsocks 2022 ChaCha20 requires a dedicated inbound with one key", tag)
+		}
 		var arrKey string
 		switch strings.ToLower(protocol) {
 		case "vless", "vmess", "trojan", "shadowsocks", "hysteria":
@@ -5096,6 +5108,12 @@ func applyAddClientToConfig(config map[string]interface{}, tag string, client ma
 		return m, true, nil
 	}
 	return nil, false, fmt.Errorf("inbound %s not found", tag)
+}
+
+func isShadowsocks2022ChaChaInbound(protocol string, settings map[string]interface{}) bool {
+	method, _ := settings["method"].(string)
+	return strings.EqualFold(protocol, "shadowsocks") &&
+		strings.EqualFold(strings.TrimSpace(method), "2022-blake3-chacha20-poly1305")
 }
 
 // applyAddUserToRouteInConfig 在 config["routing"].rules 中按 marktag / outboundTag 找匹配 rule,

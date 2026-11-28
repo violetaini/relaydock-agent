@@ -1,11 +1,19 @@
 package handler
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 
 	"github.com/violetaini/relaydock-agent/internal/constants"
 )
+
+func constantTimeTokenEqual(provided, expected string) bool {
+	if len(provided) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
 
 func SilentAuthMiddleware(token string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -32,5 +40,5 @@ func silentAuthenticate(r *http.Request, token string) bool {
 	}
 
 	value, ok := strings.CutPrefix(r.Header.Get(constants.HeaderAuthorization), constants.BearerPrefix)
-	return ok && value == token
+	return ok && constantTimeTokenEqual(value, token)
 }
