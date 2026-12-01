@@ -135,6 +135,7 @@ func newXrayInstallCommand(ctx context.Context, version string) *exec.Cmd {
 
 // ManageHandler 处理子端管理接口请求。
 type ManageHandler struct {
+	tokenMu             sync.RWMutex
 	configToken         string
 	configPath          string
 	masterURLMu         sync.RWMutex
@@ -194,6 +195,20 @@ type ManageHandler struct {
 
 // SetLogPath 注入 agent 自身日志文件路径,供 HandleGetLogs 读取。
 func (h *ManageHandler) SetLogPath(p string) { h.logPath = p }
+
+// SetToken updates the expected Bearer token at runtime when master rotates it.
+func (h *ManageHandler) SetToken(token string) {
+	h.tokenMu.Lock()
+	h.configToken = token
+	h.tokenMu.Unlock()
+}
+
+func (h *ManageHandler) currentToken() string {
+	h.tokenMu.RLock()
+	tok := h.configToken
+	h.tokenMu.RUnlock()
+	return tok
+}
 
 // SetXrayAccessLogPath 注入内嵌 xray 的 access log 文件路径。
 func (h *ManageHandler) SetXrayAccessLogPath(p string) { h.xrayAccessLogPath = p }
@@ -930,12 +945,13 @@ func (h *ManageHandler) authenticate(r *http.Request) bool {
 		return false
 	}
 
-	if h.configToken == "" {
+	expected := h.currentToken()
+	if expected == "" {
 		return true
 	}
 
 	token, ok := strings.CutPrefix(r.Header.Get(constants.HeaderAuthorization), constants.BearerPrefix)
-	return ok && constantTimeTokenEqual(token, h.configToken)
+	return ok && constantTimeTokenEqual(token, expected)
 }
 
 // 输出 JSON 响应。

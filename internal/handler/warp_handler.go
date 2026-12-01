@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/violetaini/relaydock-agent/internal/constants"
@@ -24,6 +25,7 @@ import (
 
 // WarpHandler 持有 warp service + 一个回调用于复用 ManageHandler 的 outbound 管理能力。
 type WarpHandler struct {
+	tokenMu     sync.RWMutex
 	configToken string
 	service     *warp.Service
 	manage      *ManageHandler // 复用 addOutbound / removeOutbound / persistOutbound / findXrayAPIPort
@@ -32,6 +34,20 @@ type WarpHandler struct {
 // NewWarpHandler 在 main.go 里构造,传入 token + warp service + manage handler。
 func NewWarpHandler(configToken string, svc *warp.Service, manage *ManageHandler) *WarpHandler {
 	return &WarpHandler{configToken: configToken, service: svc, manage: manage}
+}
+
+// SetToken updates the expected Bearer token at runtime.
+func (h *WarpHandler) SetToken(token string) {
+	h.tokenMu.Lock()
+	h.configToken = token
+	h.tokenMu.Unlock()
+}
+
+func (h *WarpHandler) currentToken() string {
+	h.tokenMu.RLock()
+	tok := h.configToken
+	h.tokenMu.RUnlock()
+	return tok
 }
 
 // Service 暴露内部 service,供 agent client 在 heartbeat 时查状态上报。
@@ -290,13 +306,14 @@ func (h *WarpHandler) auth(r *http.Request) bool {
 	if !constants.IsAgentUserAgent(r.Header.Get(constants.HeaderUserAgent)) {
 		return false
 	}
-	if h.configToken == "" {
+	expected := h.currentToken()
+	if expected == "" {
 		return true
 	}
 	token := r.Header.Get(constants.HeaderAuthorization)
 	const prefix = "Bearer "
 	if len(token) > len(prefix) && token[:len(prefix)] == prefix {
-		return constantTimeTokenEqual(token[len(prefix):], h.configToken)
+		return constantTimeTokenEqual(token[len(prefix):], expected)
 	}
 	return false
 }

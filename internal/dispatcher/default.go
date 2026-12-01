@@ -236,6 +236,8 @@ func (d *Dispatcher) getLink(ctx context.Context) (*transport.Link, *transport.L
 			return nil, nil, errors.New("user access denied: ", user.Email)
 		}
 		if hasLimit {
+			d.Limiter.AcquireBucketRef(bucket)
+			context.AfterFunc(ctx, func() { d.Limiter.ReleaseBucketRef(bucket) })
 			inboundLink.Writer = d.Limiter.RateWriter(inboundLink.Writer, bucket)
 			outboundLink.Writer = d.Limiter.RateWriter(outboundLink.Writer, bucket)
 		}
@@ -401,6 +403,8 @@ func (d *Dispatcher) applyInboundLinkLimits(ctx context.Context, si *session.Inb
 			common.Close(outbound.Writer)
 			return errors.New("user access denied: ", user.Email)
 		} else if hasLimit {
+			d.Limiter.AcquireBucketRef(bucket)
+			context.AfterFunc(ctx, func() { d.Limiter.ReleaseBucketRef(bucket) })
 			outbound.Reader = d.Limiter.RateReader(outbound.Reader, bucket)
 			outbound.Writer = d.Limiter.RateWriter(outbound.Writer, bucket)
 			if d.Limiter.ShouldDisableSplice(si.Tag, bucket) {

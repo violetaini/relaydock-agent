@@ -127,7 +127,7 @@ func (h *LineSpeedHandler) validate(w http.ResponseWriter, r *http.Request, meth
 	}
 	// Installing software and consuming line bandwidth are privileged operations.
 	// Unlike legacy read-only child endpoints, never allow these routes with an empty token.
-	if h.manage == nil || h.manage.configToken == "" || !h.manage.authenticate(r) {
+	if h.manage == nil || h.manage.currentToken() == "" || !h.manage.authenticate(r) {
 		writeError(w, http.StatusUnauthorized, "Unauthorized")
 		return false
 	}

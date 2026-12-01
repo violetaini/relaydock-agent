@@ -1105,7 +1105,7 @@ func (h *ManageHandler) handleAgentUninstallV2(w http.ResponseWriter, r *http.Re
 		return
 	}
 	isInternalWSRPC := r.Header.Get("X-WS-RPC") == "1" && r.RemoteAddr == "ws-rpc"
-	if h.configToken == "" && !isInternalWSRPC {
+	if h.currentToken() == "" && !isInternalWSRPC {
 		writeError(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}

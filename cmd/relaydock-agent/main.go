@@ -512,10 +512,18 @@ func main() {
 		}
 	}
 
+	silentAuthHandler, updateSilentAuthToken := handler.NewDynamicSilentAuthMiddleware(cfg.Token, pullHandler)
+	agentClient.SetTokenUpdateHook(func(newToken string) {
+		updateSilentAuthToken(newToken)
+		manageHandler.SetToken(newToken)
+		warpHandler.SetToken(newToken)
+		apiHandler.SetToken(newToken)
+	})
+
 	// 创建 HTTP 服务（不设置 WriteTimeout，避免影响 SSE 长连接）
 	server := &http.Server{
 		Addr:        ":" + cfg.ListenPort,
-		Handler:     handler.SilentAuthMiddleware(cfg.Token, pullHandler),
+		Handler:     silentAuthHandler,
 		ReadTimeout: constants.DefaultReadTimeout,
 	}
 

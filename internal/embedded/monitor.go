@@ -166,14 +166,34 @@ func (m *SpeedMonitor) Evaluate(userDeltas map[string]int64, elapsed time.Durati
 	}
 
 	for stateKey, state := range m.userState {
-		if _, active := activeKeys[stateKey]; !active {
-			if now.After(state.limitedUntil) {
-				if state.restoreTimer != nil {
-					state.restoreTimer.Stop()
-					state.restoreTimer = nil
-				}
-				delete(m.userState, stateKey)
+		if _, active := activeKeys[stateKey]; active {
+			continue
+		}
+		var tag, email string
+		if idx := strings.IndexByte(stateKey, '\x00'); idx >= 0 {
+			tag = stateKey[:idx]
+			email = stateKey[idx+1:]
+		} else {
+			email = stateKey
+		}
+		var rules []AutoSpeedLimitRule
+		if tag != "" {
+			rules = m.rulesByTag[tag]
+		} else {
+			rules = m.rules
+		}
+		if len(rules) > 0 {
+			m.evaluateRulesForTarget(stateKey, tag, email, rules, 0, now, elapsed)
+		} else {
+			state.sustainedStart = time.Time{}
+			state.burstEvents = nil
+		}
+		if now.After(state.limitedUntil) && state.sustainedStart.IsZero() && len(state.burstEvents) == 0 {
+			if state.restoreTimer != nil {
+				state.restoreTimer.Stop()
+				state.restoreTimer = nil
 			}
+			delete(m.userState, stateKey)
 		}
 	}
 }

@@ -163,6 +163,7 @@ type Session struct {
 	closed       bool
 	done         *done.Instance
 	XUDP         *XUDP
+	cancel       context.CancelFunc
 }
 
 // Close closes all resources associated with this session.
@@ -176,6 +177,9 @@ func (s *Session) Close(locked bool) error {
 		return nil
 	}
 	s.closed = true
+	if s.XUDP == nil && s.cancel != nil {
+		s.cancel()
+	}
 	if s.done != nil {
 		s.done.Close()
 	}

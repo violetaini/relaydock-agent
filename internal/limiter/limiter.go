@@ -206,6 +206,44 @@ type Limiter struct {
 	// 否则会把 auto 限速正在用的 bucket 删掉或重置成无限,导致不同连接/不同端口出现绕过。
 	autoLimited sync.Map // key: "tag|email" -> uint64
 	autoRules   sync.Map // key: tag -> bool
+	bucketRefs  sync.Map // key: *rate.Limiter -> *atomic.Int64 (active open link refs)
+}
+
+func (l *Limiter) AcquireBucketRef(bucket *rate.Limiter) {
+	if l == nil || bucket == nil {
+		return
+	}
+	if v, ok := l.bucketRefs.Load(bucket); ok {
+		v.(*atomic.Int64).Add(1)
+		return
+	}
+	counter := new(atomic.Int64)
+	actual, _ := l.bucketRefs.LoadOrStore(bucket, counter)
+	actual.(*atomic.Int64).Add(1)
+}
+
+func (l *Limiter) ReleaseBucketRef(bucket *rate.Limiter) {
+	if l == nil || bucket == nil {
+		return
+	}
+	v, ok := l.bucketRefs.Load(bucket)
+	if !ok {
+		return
+	}
+	counter := v.(*atomic.Int64)
+	if counter.Add(-1) <= 0 {
+		counter.Store(0)
+	}
+}
+
+func (l *Limiter) bucketRefCount(bucket *rate.Limiter) int64 {
+	if l == nil || bucket == nil {
+		return 0
+	}
+	if v, ok := l.bucketRefs.Load(bucket); ok {
+		return v.(*atomic.Int64).Load()
+	}
+	return 0
 }
 
 func autoLimitKey(tag, email string) string {
@@ -539,15 +577,21 @@ func (l *Limiter) GetOnlineUsers(tag string) map[string][]string {
 
 	// Clean up stale buckets(本周期没有活跃 IP 的 email)。
 	// 按 (tag, email) 跳过正被 auto 限速的表项:防止不同端口误保留或清错。
-	info.BucketHub.Range(func(key, _ interface{}) bool {
+	info.BucketHub.Range(func(key, val interface{}) bool {
 		email := key.(string)
 		if _, exists := info.UserOnlineIP.Load(email); exists {
+			return true
+		}
+		if bucket, ok := val.(*rate.Limiter); ok && l.bucketRefCount(bucket) > 0 {
 			return true
 		}
 		if l.getAutoLimit(tag, email) > 0 {
 			return true
 		}
 		info.BucketHub.Delete(email)
+		if bucket, ok := val.(*rate.Limiter); ok {
+			l.bucketRefs.Delete(bucket)
+		}
 		return true
 	})
 

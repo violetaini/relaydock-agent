@@ -261,8 +261,10 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 		return nil
 	}
 
-	link, err := w.dispatcher.Dispatch(ctx, meta.Target)
+	sessionCtx, cancelSession := context.WithCancel(ctx)
+	link, err := w.dispatcher.Dispatch(sessionCtx, meta.Target)
 	if err != nil {
+		cancelSession()
 		if meta.Option.Has(OptionData) {
 			buf.Copy(NewStreamReader(reader), buf.Discard)
 		}
@@ -274,6 +276,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 		parent:       w.sessionManager,
 		ID:           meta.SessionID,
 		transferType: protocol.TransferTypeStream,
+		cancel:       cancelSession,
 	}
 	if meta.Target.Network == net.Network_UDP {
 		s.transferType = protocol.TransferTypePacket
@@ -282,7 +285,7 @@ func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata,
 		s.Close(false)
 		return errors.New("failed to add new session")
 	}
-	go handle(ctx, s, w.link.Writer)
+	go handle(sessionCtx, s, w.link.Writer)
 	if !meta.Option.Has(OptionData) {
 		return nil
 	}

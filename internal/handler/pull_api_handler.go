@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/violetaini/relaydock-agent/internal/agent"
 	"github.com/violetaini/relaydock-agent/internal/constants"
@@ -13,6 +14,7 @@ import (
 // APIHandler 处理来自主控端的请求（拉取模式）。
 type APIHandler struct {
 	client      *agent.Client
+	tokenMu     sync.RWMutex
 	configToken string
 }
 
@@ -22,6 +24,20 @@ func NewAPIHandler(client *agent.Client, configToken string) *APIHandler {
 		client:      client,
 		configToken: configToken,
 	}
+}
+
+// SetToken updates the expected Bearer token at runtime.
+func (h *APIHandler) SetToken(token string) {
+	h.tokenMu.Lock()
+	h.configToken = token
+	h.tokenMu.Unlock()
+}
+
+func (h *APIHandler) currentToken() string {
+	h.tokenMu.RLock()
+	tok := h.configToken
+	h.tokenMu.RUnlock()
+	return tok
 }
 
 // 返回流量数据。
@@ -94,10 +110,11 @@ func (h *APIHandler) authenticate(r *http.Request) bool {
 		return false
 	}
 
-	if h.configToken == "" {
+	expected := h.currentToken()
+	if expected == "" {
 		return true
 	}
 
 	token, ok := strings.CutPrefix(r.Header.Get(constants.HeaderAuthorization), constants.BearerPrefix)
-	return ok && constantTimeTokenEqual(token, h.configToken)
+	return ok && constantTimeTokenEqual(token, expected)
 }

@@ -74,7 +74,8 @@ type Client struct {
 	speedMu        sync.Mutex
 
 	// 流量采集时间（用于计算用户网速）
-	lastTrafficTime time.Time
+	lastTrafficTime     time.Time
+	lastTrafficUserSnap map[string]int64
 
 	// 限速评估（基于快照，不重置计数器）
 	lastLimitEvalTime   time.Time
@@ -152,6 +153,23 @@ type Client struct {
 	// 它只暂停/恢复 RelayDock-owned inbounds,不会停掉或重启整台 Xray。Client 不直接持
 	// ManageHandler 引用,故用回调解耦(仿 onWSConnected 范式)。
 	onXrayAuthChange func(authorized bool)
+
+	tokenMu       sync.RWMutex
+	onTokenUpdate func(string)
+}
+
+// SetTokenUpdateHook registers a callback notified whenever master pushes token_update.
+func (c *Client) SetTokenUpdateHook(fn func(string)) {
+	c.tokenMu.Lock()
+	c.onTokenUpdate = fn
+	c.tokenMu.Unlock()
+}
+
+func (c *Client) currentToken() string {
+	c.tokenMu.RLock()
+	tok := c.config.Token
+	c.tokenMu.RUnlock()
+	return tok
 }
 
 // SetXrayAuthHandler 注入「面板托管入站授权变化 → 同步托管 inbound」回调。main.go 启动时调一次。
@@ -354,7 +372,7 @@ func (c *Client) newRequest(ctx context.Context, method, urlStr string, body []b
 		return nil, err
 	}
 	req.Header.Set(constants.HeaderContentType, constants.ContentTypeJSON)
-	req.Header.Set(constants.HeaderAuthorization, constants.BearerPrefix+c.config.Token)
+	req.Header.Set(constants.HeaderAuthorization, constants.BearerPrefix+c.currentToken())
 	req.Header.Set(constants.HeaderUserAgent, constants.AgentUserAgent)
 	return req, nil
 }
@@ -655,7 +673,7 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 		warpInstalled = c.warpStatusFn()
 	}
 	authPayload, _ := json.Marshal(map[string]any{
-		"token":               c.config.Token,
+		"token":               c.currentToken(),
 		"public_ipv4":         publicIPv4,
 		"public_ipv6":         publicIPv6,
 		"warp_installed":      warpInstalled,
@@ -893,9 +911,12 @@ func (c *Client) sendTrafficData(conn *websocket.Conn) error {
 		stats = &collector.XrayStats{}
 	}
 
-	// collectLocalMetrics 使用 Set(0) 重置了计数器，需要同步重置快照基线
-	c.lastUserTrafficSnap = nil
-	c.lastLimitEvalTime = now
+	// external 模式 collectLocalMetrics 使用 Set(0) 重置计数器，需要重置快照基线；
+	// embedded 模式 CollectStats 使用 non-destructive Value() 累计读数，绝不能重置 eval 快照基线。
+	if c.embeddedXray == nil {
+		c.lastUserTrafficSnap = nil
+		c.lastLimitEvalTime = now
+	}
 
 	payloadMap := map[string]interface{}{
 		"stats": stats,
@@ -929,13 +950,30 @@ func (c *Client) sendTrafficData(conn *websocket.Conn) error {
 			}
 		}
 
-		if monitor := c.embeddedXray.GetSpeedMonitor(); monitor != nil && !c.lastTrafficTime.IsZero() {
-			elapsed := now.Sub(c.lastTrafficTime)
+		if monitor := c.embeddedXray.GetSpeedMonitor(); monitor != nil {
 			userDeltas := make(map[string]int64, len(stats.User))
+			hadBaseline := c.lastTrafficUserSnap != nil && !c.lastTrafficTime.IsZero()
+			nextSnap := make(map[string]int64, len(stats.User))
 			for email, td := range stats.User {
-				userDeltas[email] = td.Uplink + td.Downlink
+				total := td.Uplink + td.Downlink
+				nextSnap[email] = total
+				if hadBaseline {
+					prev := c.lastTrafficUserSnap[email]
+					delta := total - prev
+					if total < prev {
+						delta = total
+					}
+					if delta > 0 {
+						userDeltas[email] = delta
+					}
+				}
 			}
-			monitor.Evaluate(userDeltas, elapsed)
+			c.lastTrafficUserSnap = nextSnap
+
+			elapsed := now.Sub(c.lastTrafficTime)
+			if hadBaseline && elapsed > 0 && c.lastLimitEvalTime.IsZero() {
+				monitor.Evaluate(userDeltas, elapsed)
+			}
 			if speeds := monitor.GetUserSpeeds(); len(speeds) > 0 {
 				payloadMap["user_speeds"] = speeds
 			}
@@ -1395,8 +1433,10 @@ func (c *Client) sendTrafficHTTP(ctx context.Context) error {
 	}
 
 	now := time.Now()
-	c.lastUserTrafficSnap = nil
-	c.lastLimitEvalTime = now
+	if c.embeddedXray == nil {
+		c.lastUserTrafficSnap = nil
+		c.lastLimitEvalTime = now
+	}
 
 	// 系统级网卡累计,见 sendTrafficData 同段注释 —— WS / HTTP 两条上报路径保持一致。
 	sysRx, sysTx := c.getSystemNetworkStats()
@@ -1829,9 +1869,7 @@ func (c *Client) evaluateSpeedLimits() {
 	c.lastLimitEvalTime = now
 	c.lastUserTrafficSnap = snapshot
 
-	if len(userDeltas) > 0 {
-		monitor.Evaluate(userDeltas, elapsed)
-	}
+	monitor.Evaluate(userDeltas, elapsed)
 }
 
 // 从 /proc/net/dev 读取网卡统计。
@@ -2161,7 +2199,13 @@ func (c *Client) handleTokenUpdate(payload WSTokenUpdatePayload) {
 	}
 
 	// 更新内存中的 token，并持久化到 config.yaml，避免后续重启/切换 xray_mode 回退旧 token 导致 WS 鉴权失败。
+	c.tokenMu.Lock()
 	c.config.Token = token
+	hook := c.onTokenUpdate
+	c.tokenMu.Unlock()
+	if hook != nil {
+		hook(token)
+	}
 	if err := c.persistConfigField("token", strconv.Quote(token)); err != nil {
 		log.Printf("[Agent] Failed to persist updated token to config file: %v", err)
 	}

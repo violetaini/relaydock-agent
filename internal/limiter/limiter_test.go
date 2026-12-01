@@ -292,3 +292,33 @@ func TestSyncInboundLimiterPreservesActiveAutoLimitAndTakesStrictest(t *testing.
 		t.Fatalf("restored limit=%v want 500000", b.Limit())
 	}
 }
+
+func TestActiveBucketRefSurvivesOnlineIPSweep(t *testing.T) {
+	l := New()
+	const tag = "long-lived-in"
+	const email = "alice__long-lived"
+	l.AddInboundLimiter(tag, 0, []UserInfo{{UID: 1, Email: email, SpeedLimit: 0}})
+
+	bucket, hasLimit, reject := l.GetUserBucket(tag, email, "198.51.100.77")
+	if !hasLimit || reject || bucket == nil {
+		t.Fatalf("GetUserBucket: hasLimit=%v reject=%v bucket=%v", hasLimit, reject, bucket)
+	}
+
+	l.AcquireBucketRef(bucket)
+	l.GetOnlineUsers(tag)
+	l.GetOnlineUsers(tag)
+	l.GetOnlineUsers(tag)
+
+	// While a long-lived connection holds a ref, SetUserSpeed must hit the SAME bucket in BucketHub.
+	l.SetUserSpeed(tag, email, 125000)
+	if got := int(bucket.Limit()); got != 125000 {
+		t.Fatalf("long-lived bucket limit=%d want 125000", got)
+	}
+
+	l.SetUserSpeed(tag, email, 0)
+	l.ReleaseBucketRef(bucket)
+	l.GetOnlineUsers(tag)
+	if _, ok := bucketOf(l, tag, email); ok {
+		t.Fatal("released idle bucket should be cleaned up once online IPs sweep")
+	}
+}

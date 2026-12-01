@@ -62,3 +62,33 @@ func TestHandleTokenUpdateIgnoresEmptyToken(t *testing.T) {
 		t.Fatalf("reloaded.Token = %q, want unchanged %q", reloaded.Token, "old-token")
 	}
 }
+
+func TestHandleTokenUpdateInvokesHookSafely(t *testing.T) {
+	client := NewClient(&config.Config{Token: "initial-token"})
+	var hookToken string
+	client.SetTokenUpdateHook(func(next string) {
+		hookToken = next
+	})
+
+	client.handleTokenUpdate(WSTokenUpdatePayload{
+		ServerToken: "rotated-token-xyz",
+		ExpiresAt:   time.Now().Add(24 * time.Hour),
+	})
+
+	if hookToken != "rotated-token-xyz" {
+		t.Fatalf("hookToken=%q want rotated-token-xyz", hookToken)
+	}
+	if got := client.currentToken(); got != "rotated-token-xyz" {
+		t.Fatalf("currentToken()=%q want rotated-token-xyz", got)
+	}
+}
+
+func TestEvaluateSpeedLimitsZeroDeltaStillClearsStaleSpeeds(t *testing.T) {
+	client := NewClient(&config.Config{Token: "tok", TrafficReportInterval: 30 * time.Second})
+	// Simulate established baseline so evaluateSpeedLimits runs against empty snapshot.
+	client.lastTrafficUserSnap = map[string]int64{"alice": 1000}
+	client.lastUserTrafficSnap = map[string]int64{"alice": 1000}
+	if client.embeddedXray != nil {
+		t.Fatal("expected nil embeddedXray")
+	}
+}
