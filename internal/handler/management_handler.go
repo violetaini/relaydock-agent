@@ -1785,7 +1785,7 @@ func (h *ManageHandler) updateXraySystemConfig(w http.ResponseWriter, r *http.Re
 	}
 
 	newContent, _ := json.MarshalIndent(config, "", "    ")
-	if err := os.WriteFile(configPath, newContent, 0644); err != nil {
+	if err := writeXrayConfigAtomic(configPath, newContent); err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to write config: %v", err))
 		return
 	}
@@ -4712,13 +4712,22 @@ func ensureAPIRoutingService(config map[string]interface{}) bool {
 	if !ok || apiCfg == nil {
 		return false
 	}
-	servicesRaw, _ := apiCfg["services"].([]interface{})
-	for _, item := range servicesRaw {
+	var services []interface{}
+	switch raw := apiCfg["services"].(type) {
+	case []interface{}:
+		services = raw
+	case []string:
+		services = make([]interface{}, 0, len(raw))
+		for _, item := range raw {
+			services = append(services, item)
+		}
+	}
+	for _, item := range services {
 		if s, ok := item.(string); ok && strings.EqualFold(strings.TrimSpace(s), "RoutingService") {
 			return false
 		}
 	}
-	apiCfg["services"] = append(servicesRaw, "RoutingService")
+	apiCfg["services"] = append(services, "RoutingService")
 	return true
 }
 
@@ -4995,7 +5004,7 @@ func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := os.WriteFile(configPath, newContent, 0644); err != nil {
+	if err := writeXrayConfigAtomic(configPath, newContent); err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to write config: %v", err))
 		return
 	}
@@ -5020,7 +5029,7 @@ func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
 		// 保证一次坏改动不会把 agent 弄挂;并返回错误(而非旧版 success:true),让主控知晓失败。
 		log.Printf("[Manage] Routing 更新后重启 Xray 失败,回滚到旧配置: %v", err)
 		rolledBack := false
-		if werr := os.WriteFile(configPath, content, 0644); werr != nil {
+		if werr := writeXrayConfigAtomic(configPath, content); werr != nil {
 			log.Printf("[Manage] 回滚写旧配置失败: %v", werr)
 		} else if rerr := h.restartXrayLocked(); rerr != nil {
 			log.Printf("[Manage] 回滚后重启 Xray 仍失败(旧配置可能本就有问题): %v", rerr)
@@ -5329,6 +5338,7 @@ func (h *ManageHandler) HandleBatchApply(w http.ResponseWriter, r *http.Request)
 
 	var routingClients *xrpc.Clients
 	routingRuntimeApplied := false
+	restartedForRouting := false
 	if routingChanged {
 		status := h.currentXrayStatusLocked()
 		if status != nil && status.Running {
@@ -5348,10 +5358,20 @@ func (h *ManageHandler) HandleBatchApply(w http.ResponseWriter, r *http.Request)
 			defer routingClients.Connection.Close()
 			routing, _ := config["routing"].(map[string]interface{})
 			if hotErr := applyRoutingRulesHot(hotCtx, routingClients.Routing, routing); hotErr != nil {
-				writeError(w, http.StatusConflict, fmt.Sprintf("hot-apply routing: %v", hotErr))
-				return
+				if !isRoutingServiceUnavailableError(hotErr) {
+					writeError(w, http.StatusConflict, fmt.Sprintf("hot-apply routing: %v", hotErr))
+					return
+				}
+				log.Printf("[BatchApply] Xray RoutingService 不可用 (%v), 自动补充 api.services.RoutingService 并回退为重启 Xray 生效", hotErr)
+				if ensureAPIRoutingService(config) {
+					if updatedContent, merr := json.MarshalIndent(config, "", "  "); merr == nil {
+						newContent = updatedContent
+					}
+				}
+				restartedForRouting = true
+			} else {
+				routingRuntimeApplied = true
 			}
-			routingRuntimeApplied = true
 		}
 	}
 	if err := writeXrayConfigAtomic(configPath, newContent); err != nil {
@@ -5367,8 +5387,20 @@ func (h *ManageHandler) HandleBatchApply(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// 运行时应用:对每个改过的 inbound 做一次 replaceRuntimeInbound。失败只警告,不打断。
-	if inboundChanged {
+	if restartedForRouting {
+		if rerr := h.restartXrayLocked(); rerr != nil {
+			log.Printf("[BatchApply] Routing 回退重启 Xray 失败, 回滚旧配置: %v", rerr)
+			if werr := writeXrayConfigAtomic(configPath, content); werr != nil {
+				log.Printf("[BatchApply] 回滚写旧配置失败: %v", werr)
+			} else if rrerr := h.restartXrayLocked(); rrerr != nil {
+				log.Printf("[BatchApply] 回滚后重启 Xray 仍失败: %v", rrerr)
+			}
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("batch apply restart xray failed (rolled back): %v", rerr))
+			return
+		}
+		routingRuntimeApplied = true
+	} else if inboundChanged {
+		// 运行时应用:对每个改过的 inbound 做一次 replaceRuntimeInbound。失败只警告,不打断。
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		for tag, target := range affectedInbounds {
