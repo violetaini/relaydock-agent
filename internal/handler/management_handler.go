@@ -42,6 +42,8 @@ import (
 	xserial "github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var nginxInstalling atomic.Bool
@@ -4690,6 +4692,36 @@ func applyObservatory(config map[string]interface{}, key string, raw json.RawMes
 	}
 }
 
+func isRoutingServiceUnavailableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if st, ok := status.FromError(err); ok && st.Code() == codes.Unimplemented {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "unknown service xray.app.router.command.RoutingService") ||
+		strings.Contains(msg, "code = Unimplemented")
+}
+
+func ensureAPIRoutingService(config map[string]interface{}) bool {
+	if config == nil {
+		return false
+	}
+	apiCfg, ok := config["api"].(map[string]interface{})
+	if !ok || apiCfg == nil {
+		return false
+	}
+	servicesRaw, _ := apiCfg["services"].([]interface{})
+	for _, item := range servicesRaw {
+		if s, ok := item.(string); ok && strings.EqualFold(strings.TrimSpace(s), "RoutingService") {
+			return false
+		}
+	}
+	apiCfg["services"] = append(servicesRaw, "RoutingService")
+	return true
+}
+
 func applyRoutingRulesHot(ctx context.Context, routingClient routercommand.RoutingServiceClient, routing map[string]interface{}) error {
 	raw, err := json.Marshal(routing)
 	if err != nil {
@@ -4925,30 +4957,36 @@ func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
 		}
 		defer clients.Connection.Close()
 		if err := applyRoutingRulesHot(ctx, clients.Routing, req.Routing); err != nil {
-			writeError(w, http.StatusConflict, fmt.Sprintf("Failed to hot-apply routing rules (upgrade the Xray core if AddRule is unavailable): %v", err))
-			return
-		}
-		newContent, err := json.MarshalIndent(config, "", "  ")
-		if err != nil {
-			_ = applyRoutingRulesHot(ctx, clients.Routing, originalRouting)
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to marshal config: %v", err))
-			return
-		}
-		if err := writeXrayConfigAtomic(configPath, newContent); err != nil {
-			rollbackErr := applyRoutingRulesHot(ctx, clients.Routing, originalRouting)
-			if rollbackErr != nil {
-				writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to persist routing config: %v; runtime rollback failed: %v", err, rollbackErr))
+			if !isRoutingServiceUnavailableError(err) {
+				writeError(w, http.StatusConflict, fmt.Sprintf("Failed to hot-apply routing rules (upgrade the Xray core if AddRule is unavailable): %v", err))
 				return
 			}
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to persist routing config: %v; runtime rules restored", err))
+			// 旧配置或导入配置可能未在 api.services 中启用 RoutingService；自动补全并回退到重启 Xray 生效，之后即可热更新。
+			log.Printf("[Manage] Xray RoutingService 不可用 (%v), 自动补充 api.services.RoutingService 并回退为重启 Xray 生效", err)
+			ensureAPIRoutingService(config)
+		} else {
+			newContent, err := json.MarshalIndent(config, "", "  ")
+			if err != nil {
+				_ = applyRoutingRulesHot(ctx, clients.Routing, originalRouting)
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to marshal config: %v", err))
+				return
+			}
+			if err := writeXrayConfigAtomic(configPath, newContent); err != nil {
+				rollbackErr := applyRoutingRulesHot(ctx, clients.Routing, originalRouting)
+				if rollbackErr != nil {
+					writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to persist routing config: %v; runtime rollback failed: %v", err, rollbackErr))
+					return
+				}
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to persist routing config: %v; runtime rules restored", err))
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"success":         true,
+				"runtime_applied": true,
+				"message":         "Routing updated in runtime and persisted without restarting Xray",
+			})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"success":         true,
-			"runtime_applied": true,
-			"message":         "Routing updated in runtime and persisted without restarting Xray",
-		})
-		return
 	}
 
 	newContent, err := json.MarshalIndent(config, "", "  ")

@@ -14,6 +14,8 @@ import (
 	"github.com/violetaini/relaydock-agent/internal/constants"
 	routercommand "github.com/xtls/xray-core/app/router/command"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type recordingRoutingClient struct {
@@ -140,5 +142,34 @@ func TestBatchRoutingPersistsStoppedXrayWithoutRestart(t *testing.T) {
 	}
 	if handler.embeddedXray != nil {
 		t.Fatal("stopped Xray was started by a batch routing update")
+	}
+}
+
+func TestEnsureAPIRoutingServiceAndUnavailableError(t *testing.T) {
+	if !isRoutingServiceUnavailableError(status.Error(codes.Unimplemented, "unknown service xray.app.router.command.RoutingService")) {
+		t.Fatal("expected gRPC Unimplemented error to be treated as unavailable RoutingService")
+	}
+	if !isRoutingServiceUnavailableError(errors.New("replace runtime routing rules: rpc error: code = Unimplemented desc = unknown service xray.app.router.command.RoutingService")) {
+		t.Fatal("expected wrapped string Unimplemented error to be treated as unavailable RoutingService")
+	}
+	if isRoutingServiceUnavailableError(errors.New("invalid matcher")) {
+		t.Fatal("unexpected match for unrelated error")
+	}
+
+	cfg := map[string]interface{}{
+		"api": map[string]interface{}{
+			"tag":      "api",
+			"services": []interface{}{"HandlerService", "LoggerService", "StatsService"},
+		},
+	}
+	if !ensureAPIRoutingService(cfg) {
+		t.Fatal("expected ensureAPIRoutingService to add missing RoutingService")
+	}
+	if ensureAPIRoutingService(cfg) {
+		t.Fatal("expected ensureAPIRoutingService to be idempotent when already present")
+	}
+	services := cfg["api"].(map[string]interface{})["services"].([]interface{})
+	if len(services) != 4 || services[3] != "RoutingService" {
+		t.Fatalf("unexpected api.services: %#v", services)
 	}
 }
