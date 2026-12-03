@@ -44,6 +44,8 @@ CLAUDE.md
 sign-local.sh.example
 sign-local.sh
 *_test.go
+!internal/agent/webssh_test.go
+!internal/agent/webssh_linux_test.go
 !internal/agent/nginx_mode_test.go
 !internal/agent/token_update_test.go
 !internal/agent/xray_version_capability_test.go

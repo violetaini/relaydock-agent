@@ -1,0 +1,148 @@
+package agent
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const webSSHMaxFrame = 8192
+
+type webSSHInvitation struct {
+	SessionID string `json:"session_id"`
+	Ticket    string `json:"ticket"`
+}
+
+func (i webSSHInvitation) valid() bool {
+	_, idErr := hex.DecodeString(i.SessionID)
+	_, ticketErr := hex.DecodeString(i.Ticket)
+	return len(i.SessionID) == 24 && len(i.Ticket) == 64 && idErr == nil && ticketErr == nil
+}
+
+type webSSHTerminal interface {
+	io.ReadWriteCloser
+	Resize(cols, rows uint16) error
+}
+
+func webSSHURL(master string) (string, bool) {
+	u, err := url.Parse(master)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	return (&url.URL{Scheme: "wss", Host: u.Host, Path: "/api/plugins/webssh/agent"}).String(), true
+}
+
+func (c *Client) webSSHAvailable() bool {
+	return c.webSSHState() == "ready"
+}
+
+func (c *Client) webSSHState() string {
+	_, safe := webSSHURL(c.config.MasterURL)
+	if !safe || c.masterPubKey == nil || !webSSHWorkerAvailable(c.configPath) {
+		return "unsupported"
+	}
+	if !webSSHOperatorEnabled() {
+		return "disabled"
+	}
+	return "ready"
+}
+
+func (c *Client) runWebSSH(control context.Context, invitation webSSHInvitation) {
+	remote, ok := webSSHURL(c.config.MasterURL)
+	if !ok || !invitation.valid() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(control, time.Hour)
+	defer cancel()
+	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second, NetDialContext: c.preferV4DialContext}
+	conn, response, err := dialer.DialContext(ctx, remote, http.Header{"Authorization": {"Bearer " + invitation.Ticket}})
+	if err != nil {
+		if response != nil {
+			response.Body.Close()
+		}
+		return
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	conn.SetReadLimit(webSSHMaxFrame)
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	kind, start, err := conn.ReadMessage()
+	if err != nil || kind != websocket.TextMessage || string(start) != "start" {
+		return
+	}
+	terminal, err := startWebSSHWorker(ctx, invitation.SessionID, c.configPath)
+	if err != nil {
+		return
+	}
+	defer terminal.Close()
+	_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("ready")); err != nil {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(40 * time.Second))
+	conn.SetPingHandler(func(data string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(40 * time.Second))
+		return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
+	})
+
+	end := make(chan struct{}, 2)
+	go func() {
+		defer func() { end <- struct{}{} }()
+		buf := make([]byte, webSSHMaxFrame)
+		for {
+			n, err := terminal.Read(buf)
+			if n != 0 {
+				_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+				if conn.WriteMessage(websocket.BinaryMessage, buf[:n]) != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer func() { end <- struct{}{} }()
+		for {
+			kind, payload, err := conn.ReadMessage()
+			if err != nil || !applyWebSSHInput(terminal, kind, payload) {
+				return
+			}
+		}
+	}()
+	policy := time.NewTicker(time.Second)
+	defer policy.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-end:
+			return
+		case <-policy.C:
+			if !webSSHOperatorEnabled() {
+				return
+			}
+		}
+	}
+}
+
+func applyWebSSHInput(terminal webSSHTerminal, kind int, payload []byte) bool {
+	if kind == websocket.BinaryMessage && len(payload) > 0 && len(payload) <= webSSHMaxFrame {
+		n, err := terminal.Write(payload)
+		return err == nil && n == len(payload)
+	}
+	var size struct {
+		Cols uint16 `json:"cols"`
+		Rows uint16 `json:"rows"`
+	}
+	return kind == websocket.TextMessage && len(payload) <= 64 && json.Unmarshal(payload, &size) == nil &&
+		size.Cols > 0 && size.Cols <= 512 && size.Rows > 0 && size.Rows <= 256 && terminal.Resize(size.Cols, size.Rows) == nil
+}

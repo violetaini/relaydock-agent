@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"crypto/ed25519"
@@ -48,16 +49,17 @@ const (
 
 // Client 表示连接主控端的 agent 客户端。
 type Client struct {
-	config      *config.Config
-	configPath  string
-	collector   *collector.Collector
-	xrayServers []config.XrayServer
-	wsConn      *websocket.Conn
-	wsMu        sync.Mutex
-	connected   bool
-	reconnects  int
-	stopCh      chan struct{}
-	wg          sync.WaitGroup
+	webSSHActive atomic.Bool
+	config       *config.Config
+	configPath   string
+	collector    *collector.Collector
+	xrayServers  []config.XrayServer
+	wsConn       *websocket.Conn
+	wsMu         sync.Mutex
+	connected    bool
+	reconnects   int
+	stopCh       chan struct{}
+	wg           sync.WaitGroup
 
 	startTime time.Time // 进程启动时间（固定不变，用于重启检测）
 
@@ -207,6 +209,7 @@ func (c *Client) SetXrayRestartHandler(fn func() error) {
 // SetConfigPath identifies the active YAML file used for persisted control-plane updates.
 func (c *Client) SetConfigPath(path string) {
 	c.configPath = path
+	protectDefaultWebSSHConfig(path)
 }
 
 // getPublicIPv4 / getPublicIPv6 是 ipMu 保护的读取器,供 auth / heartbeat 调用。
@@ -672,6 +675,8 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 	if c.warpStatusFn != nil {
 		warpInstalled = c.warpStatusFn()
 	}
+	capabilities := advertisedCapabilities(rpcAvailable, util.SupportsAgentUninstallV2(), strings.EqualFold(c.config.XrayMode, "embedded"))
+	capabilities["webssh_v1"] = true
 	authPayload, _ := json.Marshal(map[string]any{
 		"token":               c.currentToken(),
 		"public_ipv4":         publicIPv4,
@@ -680,11 +685,7 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 		"same_host_as_master": c.sameHostAsMaster(), // 主控同机 → 前端可显示「反代主控」入口
 		"agent_version":       version.Version,      // 主控经 WS auth 直接拿版本,不再反向 HTTP 拉 /api/child/system/info(端口隐身后仍可显示)
 		"xray_mode":           c.config.XrayMode,    // 上报当前运行模式,主控据此校正 embedded→external 漂移
-		"capabilities": advertisedCapabilities(
-			rpcAvailable,
-			util.SupportsAgentUninstallV2(),
-			strings.EqualFold(c.config.XrayMode, "embedded"),
-		),
+		"capabilities":        capabilities,
 	})
 
 	msg := map[string]interface{}{
@@ -845,15 +846,38 @@ func (c *Client) decryptMessage(message []byte) []byte {
 
 // 处理流量、速率和心跳上报。
 func (c *Client) runMessageLoop(ctx context.Context, conn *websocket.Conn) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	trafficTicker := time.NewTicker(c.config.TrafficReportInterval)
 	defer c.registerTrafficTicker(trafficTicker)() // master push config_update 时 Reset 该 ticker
 	speedTicker := time.NewTicker(c.config.SpeedReportInterval)
 	heartbeatTicker := time.NewTicker(constants.WebSocketHeartbeatInterval)
+	webSSHTicker := time.NewTicker(2 * time.Second)
 	defer trafficTicker.Stop()
 	defer speedTicker.Stop()
 	defer heartbeatTicker.Stop()
+	defer webSSHTicker.Stop()
 
-	msgCh := make(chan []byte, 10)
+	lastWebSSHState := ""
+	publishWebSSHState := func() error {
+		state := c.webSSHState()
+		if state == lastWebSSHState {
+			return nil
+		}
+		lastWebSSHState = state
+		return c.writeEncrypted(conn, map[string]any{"type": "webssh_status_v1", "payload": state})
+	}
+	if c.masterPubKey != nil {
+		if err := publishWebSSHState(); err != nil {
+			return err
+		}
+	}
+
+	type messageFrame struct {
+		data      []byte
+		encrypted bool
+	}
+	msgCh := make(chan messageFrame, 10)
 	errCh := make(chan error, 1)
 	go func() {
 		for {
@@ -863,9 +887,11 @@ func (c *Client) runMessageLoop(ctx context.Context, conn *websocket.Conn) error
 				errCh <- err
 				return
 			}
+			wrapped := len(message) > 0 && message[0] == securechan.EnvelopeVersion
 			message = c.decryptMessage(message)
+			frame := messageFrame{data: message, encrypted: wrapped && len(message) > 0 && message[0] != securechan.EnvelopeVersion}
 			select {
-			case msgCh <- message:
+			case msgCh <- frame:
 			default:
 				log.Printf("[Agent] Message queue full, dropping message")
 			}
@@ -884,7 +910,7 @@ func (c *Client) runMessageLoop(ctx context.Context, conn *websocket.Conn) error
 		case err := <-errCh:
 			return err
 		case msg := <-msgCh:
-			c.handleMessage(conn, msg)
+			c.handleMessage(ctx, conn, msg.data, msg.encrypted)
 		case <-trafficTicker.C:
 			if err := c.sendTrafficData(conn); err != nil {
 				return err
@@ -897,6 +923,12 @@ func (c *Client) runMessageLoop(ctx context.Context, conn *websocket.Conn) error
 		case <-heartbeatTicker.C:
 			if err := c.sendHeartbeat(conn); err != nil {
 				return err
+			}
+		case <-webSSHTicker.C:
+			if c.masterPubKey != nil {
+				if err := publishWebSSHState(); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -2035,7 +2067,7 @@ func (s *LicenseStatus) HasFeature(name string) bool {
 }
 
 // 处理主控端下发的消息。
-func (c *Client) handleMessage(conn *websocket.Conn, message []byte) {
+func (c *Client) handleMessage(ctx context.Context, conn *websocket.Conn, message []byte, encrypted bool) {
 	var msg struct {
 		Type    string          `json:"type"`
 		Payload json.RawMessage `json:"payload"`
@@ -2047,6 +2079,16 @@ func (c *Client) handleMessage(conn *websocket.Conn, message []byte) {
 	}
 
 	switch msg.Type {
+	case "webssh_open_v1":
+		if encrypted && c.webSSHAvailable() {
+			var invitation webSSHInvitation
+			if json.Unmarshal(msg.Payload, &invitation) == nil && invitation.valid() && c.webSSHActive.CompareAndSwap(false, true) {
+				go func() {
+					defer c.webSSHActive.Store(false)
+					c.runWebSSH(ctx, invitation)
+				}()
+			}
+		}
 	case WSMsgTypeCertDeploy:
 		var payload WSCertDeployPayload
 		if err := json.Unmarshal(msg.Payload, &payload); err != nil {

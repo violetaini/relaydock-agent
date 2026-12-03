@@ -1,0 +1,16 @@
+//go:build !linux
+
+package agent
+
+import (
+	"context"
+	"errors"
+)
+
+func webSSHWorkerAvailable(string) bool { return false }
+func protectDefaultWebSSHConfig(string) {}
+func webSSHOperatorEnabled() bool       { return false }
+
+func startWebSSHWorker(context.Context, string, string) (webSSHTerminal, error) {
+	return nil, errors.New("terminal worker requires Linux systemd")
+}
