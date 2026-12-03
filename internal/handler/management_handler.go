@@ -39,7 +39,6 @@ import (
 
 	"github.com/xtls/xray-core/app/proxyman/command"
 	routercommand "github.com/xtls/xray-core/app/router/command"
-	xserial "github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
 	"google.golang.org/grpc/codes"
@@ -4760,17 +4759,7 @@ func applyRoutingRulesHot(ctx context.Context, routingClient routercommand.Routi
 	if err != nil {
 		return fmt.Errorf("build routing config: %w", err)
 	}
-	message := xserial.ToTypedMessage(built)
-	if message == nil {
-		return errors.New("build routing typed message")
-	}
-	if _, err := routingClient.AddRule(ctx, &routercommand.AddRuleRequest{
-		Config:       message,
-		ShouldAppend: false,
-	}); err != nil {
-		return fmt.Errorf("replace runtime routing rules: %w", err)
-	}
-	return nil
+	return applyBuiltRoutingConfigHot(ctx, routingClient, built, defaultXrayRoutingAddRuleMaxBytes)
 }
 
 func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
@@ -4973,7 +4962,7 @@ func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "Xray API not available")
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		clients, err := xrpc.New(ctx, "127.0.0.1", uint16(apiPort))
 		if err != nil {
@@ -4983,6 +4972,13 @@ func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
 		defer clients.Connection.Close()
 		if err := applyRoutingRulesHot(ctx, clients.Routing, req.Routing); err != nil {
 			if !isRoutingServiceUnavailableError(err) {
+				rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 30*time.Second)
+				rollbackErr := applyRoutingRulesHot(rollbackCtx, clients.Routing, originalRouting)
+				cancelRollback()
+				if rollbackErr != nil {
+					writeError(w, http.StatusConflict, fmt.Sprintf("Failed to hot-apply routing rules (upgrade the Xray core if AddRule is unavailable): %v; runtime rollback failed: %v", err, rollbackErr))
+					return
+				}
 				writeError(w, http.StatusConflict, fmt.Sprintf("Failed to hot-apply routing rules (upgrade the Xray core if AddRule is unavailable): %v", err))
 				return
 			}
@@ -4992,12 +4988,16 @@ func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
 		} else {
 			newContent, err := json.MarshalIndent(config, "", "  ")
 			if err != nil {
-				_ = applyRoutingRulesHot(ctx, clients.Routing, originalRouting)
+				rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 30*time.Second)
+				_ = applyRoutingRulesHot(rollbackCtx, clients.Routing, originalRouting)
+				cancelRollback()
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to marshal config: %v", err))
 				return
 			}
 			if err := writeXrayConfigAtomic(configPath, newContent); err != nil {
-				rollbackErr := applyRoutingRulesHot(ctx, clients.Routing, originalRouting)
+				rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 30*time.Second)
+				rollbackErr := applyRoutingRulesHot(rollbackCtx, clients.Routing, originalRouting)
+				cancelRollback()
 				if rollbackErr != nil {
 					writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to persist routing config: %v; runtime rollback failed: %v", err, rollbackErr))
 					return
@@ -5363,7 +5363,7 @@ func (h *ManageHandler) HandleBatchApply(w http.ResponseWriter, r *http.Request)
 				writeError(w, http.StatusInternalServerError, "Xray API not available")
 				return
 			}
-			hotCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			hotCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 			defer cancel()
 			clients, connectErr := xrpc.New(hotCtx, "127.0.0.1", uint16(apiPort))
 			if connectErr != nil {
@@ -5375,6 +5375,13 @@ func (h *ManageHandler) HandleBatchApply(w http.ResponseWriter, r *http.Request)
 			routing, _ := config["routing"].(map[string]interface{})
 			if hotErr := applyRoutingRulesHot(hotCtx, routingClients.Routing, routing); hotErr != nil {
 				if !isRoutingServiceUnavailableError(hotErr) {
+					rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 30*time.Second)
+					rollbackErr := applyRoutingRulesHot(rollbackCtx, routingClients.Routing, originalRouting)
+					cancelRollback()
+					if rollbackErr != nil {
+						writeError(w, http.StatusConflict, fmt.Sprintf("hot-apply routing: %v; runtime rollback failed: %v", hotErr, rollbackErr))
+						return
+					}
 					writeError(w, http.StatusConflict, fmt.Sprintf("hot-apply routing: %v", hotErr))
 					return
 				}
@@ -5392,7 +5399,7 @@ func (h *ManageHandler) HandleBatchApply(w http.ResponseWriter, r *http.Request)
 	}
 	if err := writeXrayConfigAtomic(configPath, newContent); err != nil {
 		if routingRuntimeApplied {
-			rollbackCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			rollbackCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			if rollbackErr := applyRoutingRulesHot(rollbackCtx, routingClients.Routing, originalRouting); rollbackErr != nil {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("persist config: %v; runtime routing rollback failed: %v", err, rollbackErr))

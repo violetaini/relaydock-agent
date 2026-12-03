@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,10 +14,13 @@ import (
 	"testing"
 
 	"github.com/violetaini/relaydock-agent/internal/constants"
+	"github.com/violetaini/relaydock-agent/internal/xrpc"
+	xrouter "github.com/xtls/xray-core/app/router"
 	routercommand "github.com/xtls/xray-core/app/router/command"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 type recordingRoutingClient struct {
@@ -173,3 +178,88 @@ func TestEnsureAPIRoutingServiceAndUnavailableError(t *testing.T) {
 		t.Fatalf("unexpected api.services: %#v", services)
 	}
 }
+
+type agentRecordingRoutingServer struct {
+	routercommand.UnimplementedRoutingServiceServer
+	requests []*routercommand.AddRuleRequest
+}
+
+func (s *agentRecordingRoutingServer) AddRule(_ context.Context, request *routercommand.AddRuleRequest) (*routercommand.AddRuleResponse, error) {
+	s.requests = append(s.requests, request)
+	return &routercommand.AddRuleResponse{}, nil
+}
+
+func makeAgentSyntheticDomains(prefix string, count int) []*xrouter.Domain {
+	out := make([]*xrouter.Domain, 0, count)
+	for i := 0; i < count; i++ {
+		out = append(out, &xrouter.Domain{
+			Type:  xrouter.Domain_Domain,
+			Value: fmt.Sprintf("%s-%06d.example.com", prefix, i),
+		})
+	}
+	return out
+}
+
+func TestAgentApplyBuiltRoutingConfigHotChunksOver4MiBServer(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Default grpc.NewServer() uses the same 4 MiB MaxRecvMsgSize as Xray's commander.
+	grpcServer := grpc.NewServer()
+	srv := &agentRecordingRoutingServer{}
+	routercommand.RegisterRoutingServiceServer(grpcServer, srv)
+	go func() { _ = grpcServer.Serve(listener) }()
+	t.Cleanup(func() {
+		grpcServer.Stop()
+		_ = listener.Close()
+	})
+
+	clients, err := xrpc.New(context.Background(), "127.0.0.1", uint16(listener.Addr().(*net.TCPAddr).Port))
+	if err != nil {
+		t.Fatalf("dial grpc test server: %v", err)
+	}
+	t.Cleanup(func() { _ = clients.Connection.Close() })
+
+	built := &xrouter.Config{
+		DomainStrategy: xrouter.Config_IpIfNonMatch,
+		Rule: []*xrouter.RoutingRule{
+			{TargetTag: &xrouter.RoutingRule_Tag{Tag: "direct"}, Domain: makeAgentSyntheticDomains("multi-a", 75000)},
+			{TargetTag: &xrouter.RoutingRule_Tag{Tag: "direct"}, Domain: makeAgentSyntheticDomains("multi-b", 75000)},
+			{TargetTag: &xrouter.RoutingRule_Tag{Tag: "proxy"}, Domain: makeAgentSyntheticDomains("single-big", 140000)},
+		},
+	}
+	if size := proto.Size(built); size <= 7*1024*1024 {
+		t.Fatalf("expected > 7 MiB routing payload, got %d", size)
+	}
+
+	if err := applyBuiltRoutingConfigHot(context.Background(), clients.Routing, built, defaultXrayRoutingAddRuleMaxBytes); err != nil {
+		t.Fatalf("hot apply over default 4 MiB gRPC server failed: %v", err)
+	}
+	if len(srv.requests) < 3 {
+		t.Fatalf("expected chunked AddRule calls, got %d", len(srv.requests))
+	}
+	totalDomains := 0
+	for i, req := range srv.requests {
+		if i == 0 && req.ShouldAppend {
+			t.Fatal("batch 0 must replace runtime rules")
+		}
+		if i > 0 && !req.ShouldAppend {
+			t.Fatalf("batch %d must append", i)
+		}
+		if proto.Size(req) > defaultXrayRoutingAddRuleMaxBytes {
+			t.Fatalf("batch %d exceeded max size: %d", i, proto.Size(req))
+		}
+		inst, err := req.Config.GetInstance()
+		if err != nil {
+			t.Fatalf("unmarshal batch %d: %v", i, err)
+		}
+		for _, r := range inst.(*xrouter.Config).Rule {
+			totalDomains += len(r.Domain)
+		}
+	}
+	if totalDomains != 290000 {
+		t.Fatalf("expected 290000 domains across batches, got %d", totalDomains)
+	}
+}
+
