@@ -142,3 +142,17 @@ func TestWebSSHDynamicCredentialsFailClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestWebSSHServiceUnitFromCgroup(t *testing.T) {
+	cases := map[string]string{
+		"0::/system.slice/relaydock-agent.service\n":                       "relaydock-agent.service",
+		"1:name=systemd:/system.slice/arcway-agent.service":                "arcway-agent.service",
+		"0::/lxc/101/system.slice/relaydock-agent.service\n":               "relaydock-agent.service",
+		"2:cpu:/\n1:name=systemd:/user.slice/user-1000.slice/session.scop": "",
+	}
+	for cgroup, want := range cases {
+		if got := webSSHServiceUnitFromCgroup(cgroup); got != want {
+			t.Errorf("webSSHServiceUnitFromCgroup(%q) = %q, want %q", cgroup, got, want)
+		}
+	}
+}

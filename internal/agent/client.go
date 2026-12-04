@@ -859,13 +859,26 @@ func (c *Client) runMessageLoop(ctx context.Context, conn *websocket.Conn) error
 	defer webSSHTicker.Stop()
 
 	lastWebSSHState := ""
+	lastWebSSHReason := ""
 	publishWebSSHState := func() error {
-		state := c.webSSHState()
-		if state == lastWebSSHState {
+		state, reason := c.webSSHDiagnostic()
+		if state == lastWebSSHState && reason == lastWebSSHReason {
 			return nil
 		}
 		lastWebSSHState = state
-		return c.writeEncrypted(conn, map[string]any{"type": "webssh_status_v1", "payload": state})
+		lastWebSSHReason = reason
+		if reason != "" {
+			log.Printf("[WebSSH] State=%s (%s)", state, reason)
+		} else {
+			log.Printf("[WebSSH] State=%s", state)
+		}
+		if err := c.writeEncrypted(conn, map[string]any{"type": "webssh_status_v1", "payload": state}); err != nil {
+			return err
+		}
+		return c.writeEncrypted(conn, map[string]any{"type": "webssh_detail_v1", "payload": map[string]string{
+			"state":  state,
+			"reason": reason,
+		}})
 	}
 	if c.masterPubKey != nil {
 		if err := publishWebSSHState(); err != nil {

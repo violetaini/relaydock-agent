@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"time"
@@ -43,14 +44,24 @@ func (c *Client) webSSHAvailable() bool {
 }
 
 func (c *Client) webSSHState() string {
-	_, safe := webSSHURL(c.config.MasterURL)
-	if !safe || c.masterPubKey == nil || !webSSHWorkerAvailable(c.configPath) {
-		return "unsupported"
+	state, _ := c.webSSHDiagnostic()
+	return state
+}
+
+func (c *Client) webSSHDiagnostic() (string, string) {
+	if _, safe := webSSHURL(c.config.MasterURL); !safe {
+		return "unsupported", "master_url_not_https"
+	}
+	if c.masterPubKey == nil {
+		return "unsupported", "master_public_key_missing"
+	}
+	if ok, reason := webSSHWorkerDiagnostic(c.configPath); !ok {
+		return "unsupported", reason
 	}
 	if !webSSHOperatorEnabled() {
-		return "disabled"
+		return "disabled", "local_policy_disabled"
 	}
-	return "ready"
+	return "ready", ""
 }
 
 func (c *Client) runWebSSH(control context.Context, invitation webSSHInvitation) {
@@ -63,6 +74,7 @@ func (c *Client) runWebSSH(control context.Context, invitation webSSHInvitation)
 	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second, NetDialContext: c.preferV4DialContext}
 	conn, response, err := dialer.DialContext(ctx, remote, http.Header{"Authorization": {"Bearer " + invitation.Ticket}})
 	if err != nil {
+		log.Printf("[WebSSH] Agent dial failed: %v", err)
 		if response != nil {
 			response.Body.Close()
 		}
@@ -75,10 +87,12 @@ func (c *Client) runWebSSH(control context.Context, invitation webSSHInvitation)
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	kind, start, err := conn.ReadMessage()
 	if err != nil || kind != websocket.TextMessage || string(start) != "start" {
+		log.Printf("[WebSSH] Handshake failed before start: %v", err)
 		return
 	}
 	terminal, err := startWebSSHWorker(ctx, invitation.SessionID, c.configPath)
 	if err != nil {
+		log.Printf("[WebSSH] Failed to start isolated worker: %v", err)
 		return
 	}
 	defer terminal.Close()
