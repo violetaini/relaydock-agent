@@ -156,3 +156,23 @@ func TestWebSSHServiceUnitFromCgroup(t *testing.T) {
 		}
 	}
 }
+
+func TestProtectDefaultWebSSHConfigTightensRelativeAndStandardPaths(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("ownership checks require root on an isolated Linux test host")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("token: secret\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	protectDefaultWebSSHConfig("config.yaml")
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("expected permissions tightened to 0600, got %04o", info.Mode().Perm())
+	}
+}

@@ -7481,7 +7481,7 @@ func (h *ManageHandler) HandleSwitchXrayMode(w http.ResponseWriter, r *http.Requ
 		lines = append(lines, "xray_mode: "+req.XrayMode)
 	}
 
-	if err := os.WriteFile(h.configPath, []byte(strings.Join(lines, "\n")), 0644); err != nil {
+	if err := os.WriteFile(h.configPath, []byte(strings.Join(lines, "\n")), 0600); err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Write config: %v", err))
 		return
 	}
@@ -7567,7 +7567,7 @@ func (h *ManageHandler) HandleSwitchListenPort(w http.ResponseWriter, r *http.Re
 		out = append(out, fmt.Sprintf("listen_port: \"%d\"", req.ListenPort))
 	}
 
-	if err := os.WriteFile(h.configPath, []byte(strings.Join(out, "\n")), 0644); err != nil {
+	if err := os.WriteFile(h.configPath, []byte(strings.Join(out, "\n")), 0600); err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Write config: %v", err))
 		return
 	}
@@ -7652,7 +7652,7 @@ func (h *ManageHandler) HandleUpdateMasterURL(w http.ResponseWriter, r *http.Req
 		lines = append(lines, "master_url: "+req.MasterURL)
 	}
 
-	if err := os.WriteFile(h.configPath, []byte(strings.Join(lines, "\n")), 0644); err != nil {
+	if err := os.WriteFile(h.configPath, []byte(strings.Join(lines, "\n")), 0600); err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Write config: %v", err))
 		return
 	}

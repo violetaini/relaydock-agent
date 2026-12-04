@@ -86,18 +86,26 @@ func webSSHOwnedByRoot(info os.FileInfo) bool {
 	return ok && stat.Uid == 0
 }
 
-// Older official installers could leave default credentials readable by non-root users.
-// Tighten known standard config files in place; custom paths retain their own modes.
+// Older official installers or relative WorkingDirectory config writes could leave credentials
+// readable by non-root users; tighten regular root-owned config files to 0600 in place.
 func protectDefaultWebSSHConfig(path string) {
 	if path == "" || os.Geteuid() != 0 {
 		return
 	}
-	clean := filepath.Clean(path)
-	if clean != "/etc/relaydock-agent/config.yaml" && clean != "/etc/arcway-agent/config.yaml" {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return
+	}
+	clean := filepath.Clean(absPath)
+	if resolved, evalErr := filepath.EvalSymlinks(clean); evalErr == nil {
+		clean = filepath.Clean(resolved)
+	}
+	base := filepath.Base(clean)
+	if base != "config.yaml" && base != "config.yml" {
 		return
 	}
 	dir, err := os.Lstat(filepath.Dir(clean))
-	if err != nil || !dir.IsDir() || !webSSHOwnedByRoot(dir) || dir.Mode().Perm()&0o022 != 0 {
+	if err != nil || !dir.IsDir() || !webSSHOwnedByRoot(dir) || dir.Mode().Perm()&0o002 != 0 {
 		return
 	}
 	f, err := os.OpenFile(clean, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)

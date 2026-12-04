@@ -958,7 +958,7 @@ func persistListenPort(cfgFile, newPort string) error {
 	if !found {
 		lines = append(lines, fmt.Sprintf("listen_port: \"%s\"", newPort))
 	}
-	return os.WriteFile(cfgFile, []byte(strings.Join(lines, "\n")), 0644)
+	return os.WriteFile(cfgFile, []byte(strings.Join(lines, "\n")), 0600)
 }
 
 // killOtherRelayDockAgentProcesses 扫 /proc,把 exe 指向 relaydock-agent 但 PID 不等于自己的进程全部 SIGKILL。
