@@ -190,6 +190,7 @@ type ManageHandler struct {
 	listenPort                  int
 	portAvailabilityProbe       func(port int, networks []string) (bool, string, string)
 	xrayRunningProbe            func() bool
+	webSSHAllowed               func() bool
 }
 
 // SetLogPath 注入 agent 自身日志文件路径,供 HandleGetLogs 读取。

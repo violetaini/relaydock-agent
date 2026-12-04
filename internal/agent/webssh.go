@@ -39,6 +39,11 @@ func webSSHURL(master string) (string, bool) {
 	return (&url.URL{Scheme: "wss", Host: u.Host, Path: "/api/plugins/webssh/agent"}).String(), true
 }
 
+// WebSSHLocalPolicyEnabled reports whether local /etc/relaydock-agent/webssh.yaml policy permits WebSSH.
+func WebSSHLocalPolicyEnabled() bool {
+	return webSSHOperatorEnabled()
+}
+
 func (c *Client) webSSHAvailable() bool {
 	return c.webSSHState() == "ready"
 }

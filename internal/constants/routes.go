@@ -66,6 +66,9 @@ const (
 	PathChildLineSpeedInstall = "/api/child/line-speedtest/install"
 	PathChildLineSpeedRemove  = "/api/child/line-speedtest/remove"
 	PathChildLineSpeedRun     = "/api/child/line-speedtest/run"
+
+	PathChildWebSSHFiles     = "/api/child/webssh/files"
+	PathChildWebSSHFileChunk = "/api/child/webssh/files/chunk"
 )
 
 const (
@@ -75,6 +78,7 @@ const (
 	CapabilityWireGuardPeerUsersV1   = "wireguard_peer_users_v1"
 	CapabilityLimiterDeniedV1        = "limiter_denied_v1"
 	CapabilityForwardingSpeedLimitV1 = "forwarding_speed_limit_v1"
+	CapabilityWebSSHFilesV1          = "webssh_files_v1"
 )
 
 const (

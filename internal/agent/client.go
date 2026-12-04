@@ -677,6 +677,7 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 	}
 	capabilities := advertisedCapabilities(rpcAvailable, util.SupportsAgentUninstallV2(), strings.EqualFold(c.config.XrayMode, "embedded"))
 	capabilities["webssh_v1"] = true
+	capabilities[constants.CapabilityWebSSHFilesV1] = rpcAvailable
 	authPayload, _ := json.Marshal(map[string]any{
 		"token":               c.currentToken(),
 		"public_ipv4":         publicIPv4,

@@ -59,6 +59,10 @@ func RegisterChildRoutes(mux *http.ServeMux, apiHandler *APIHandler, manageHandl
 	mux.HandleFunc(constants.PathChildAgentUpgradeStream, manageHandler.HandleAgentUpgradeStream)
 	mux.HandleFunc(constants.PathChildAgentUninstallStream, manageHandler.HandleAgentUninstallStream)
 
+	// WebSSH 隔离文件浏览与传输（仅限加密 WS RPC 通道 + 本地 WebSSH 策略放行时可用）
+	mux.HandleFunc(constants.PathChildWebSSHFiles, manageHandler.HandleWebSSHFiles)
+	mux.HandleFunc(constants.PathChildWebSSHFileChunk, manageHandler.HandleWebSSHFileChunk)
+
 	// WARP 出站管理 — 老版本部署 warpHandler 为 nil 时跳过(不影响其他功能)
 	if warpHandler != nil {
 		mux.HandleFunc(constants.PathChildWarpInstall, warpHandler.HandleInstall)
