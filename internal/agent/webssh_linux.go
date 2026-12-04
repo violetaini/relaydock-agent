@@ -23,12 +23,11 @@ import (
 const webSSHPolicyPath = "/etc/relaydock-agent/webssh.yaml"
 
 type webSSHSystemTools struct {
-	systemdRun  string
-	systemctl   string
-	envBin      string
-	shBin       string
-	unit        string
-	protectProc bool
+	systemdRun string
+	systemctl  string
+	envBin     string
+	shBin      string
+	unit       string
 }
 
 func resolveTrustedExecutable(candidates ...string) string {
@@ -142,22 +141,6 @@ func webSSHServiceUnitFromCgroup(cgroup string) string {
 	return ""
 }
 
-func webSSHSystemdMajorVersion(systemctlPath string) int {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, systemctlPath, "--version").Output()
-	if err != nil {
-		return 0
-	}
-	fields := strings.Fields(string(out))
-	if len(fields) >= 2 {
-		if ver, err := strconv.Atoi(fields[1]); err == nil {
-			return ver
-		}
-	}
-	return 0
-}
-
 func resolveWebSSHWorkerTools(configPath string) (webSSHSystemTools, string) {
 	if os.Geteuid() != 0 {
 		return webSSHSystemTools{}, "not_root"
@@ -189,7 +172,7 @@ func resolveWebSSHWorkerTools(configPath string) (webSSHSystemTools, string) {
 		return webSSHSystemTools{}, "missing_systemctl"
 	}
 	envBin := resolveTrustedExecutable("/usr/bin/env", "/bin/env")
-	shBin := resolveTrustedExecutable("/bin/sh", "/usr/bin/sh")
+	shBin := resolveTrustedExecutable("/bin/bash", "/usr/bin/bash", "/bin/sh", "/usr/bin/sh")
 	if envBin == "" || shBin == "" {
 		return webSSHSystemTools{}, "missing_shell_tools"
 	}
@@ -198,23 +181,17 @@ func resolveWebSSHWorkerTools(configPath string) (webSSHSystemTools, string) {
 		unit = webSSHServiceUnitFromCgroup(string(cgroup))
 	}
 	return webSSHSystemTools{
-		systemdRun:  systemdRun,
-		systemctl:   systemctl,
-		envBin:      envBin,
-		shBin:       shBin,
-		unit:        unit,
-		protectProc: webSSHSystemdMajorVersion(systemctl) >= 247,
+		systemdRun: systemdRun,
+		systemctl:  systemctl,
+		envBin:     envBin,
+		shBin:      shBin,
+		unit:       unit,
 	}, ""
 }
 
 func webSSHWorkerDiagnostic(configPath string) (bool, string) {
 	_, reason := resolveWebSSHWorkerTools(configPath)
 	return reason == "", reason
-}
-
-func webSSHWorkerAvailable(configPath string) bool {
-	ok, _ := webSSHWorkerDiagnostic(configPath)
-	return ok
 }
 
 type systemdTerminal struct {
@@ -224,29 +201,15 @@ type systemdTerminal struct {
 	systemctl string
 }
 
-func webSSHWorkerArgs(user string, tools webSSHSystemTools, configFiles ...string) []string {
-	home := "/run/" + user
-	args := []string{"--quiet", "--collect", "--pty", "--wait", "--service-type=exec", "--unit=" + user + ".service",
-		"--property=DynamicUser=yes", "--property=User=" + user, "--property=Group=" + user,
-		"--property=RuntimeDirectory=" + user, "--property=RuntimeDirectoryMode=0700", "--property=UMask=0077",
-		"--property=KillMode=control-group", "--property=TimeoutStopSec=3s", "--property=RuntimeMaxSec=1h",
-		"--property=NoNewPrivileges=yes", "--property=CapabilityBoundingSet=", "--property=PrivateTmp=yes",
-		"--property=ProtectSystem=strict", "--property=ProtectHome=yes",
-		"--property=ProtectKernelTunables=yes", "--property=ProtectKernelModules=yes", "--property=ProtectControlGroups=yes",
-		"--property=RestrictSUIDSGID=yes", "--property=RestrictNamespaces=yes", "--property=TasksMax=64",
-		"--property=PrivateDevices=yes", "--property=PrivateNetwork=yes",
-		"--property=RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK", "--property=MemoryMax=256M",
-		"--working-directory=" + home}
+func webSSHWorkerArgs(unit string, tools webSSHSystemTools) []string {
+	args := []string{"--quiet", "--collect", "--pty", "--wait", "--service-type=exec", "--unit=" + unit,
+		"--uid=0", "--gid=0", "--working-directory=/root",
+		"--property=KillMode=control-group", "--property=TimeoutStopSec=3s", "--property=RuntimeMaxSec=1h"}
 	if tools.unit != "" {
 		args = append(args, "--property=BindsTo="+tools.unit, "--property=After="+tools.unit)
 	}
-	if tools.protectProc {
-		args = append(args, "--property=ProtectProc=invisible")
-	}
-	configFiles = append(configFiles, "-/var/lib/relaydock-agent", "-/etc/relaydock-agent", "-/var/lib/arcway-agent", "-/etc/arcway-agent")
-	args = append(args, "--property=InaccessiblePaths="+strings.Join(configFiles, " "))
-	return append(args, "--", tools.envBin, "-i", "PATH=/usr/bin:/bin", "TERM=xterm-256color", "LANG=C.UTF-8",
-		"HOME="+home, "USER="+user, "LOGNAME="+user, "HISTFILE=/dev/null", tools.shBin, "-i")
+	return append(args, "--", tools.envBin, "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"TERM=xterm-256color", "LANG=C.UTF-8", "HOME=/root", "USER=root", "LOGNAME=root", tools.shBin, "-il")
 }
 
 func startWebSSHWorker(ctx context.Context, id, configPath string) (webSSHTerminal, error) {
@@ -257,21 +220,8 @@ func startWebSSHWorker(ctx context.Context, id, configPath string) (webSSHTermin
 	if reason != "" {
 		return nil, fmt.Errorf("terminal worker unavailable: %s", reason)
 	}
-	configFile, err := filepath.Abs(configPath)
-	if err != nil || strings.ContainsAny(configFile, " \r\n\t'\"%\\") {
-		return nil, errors.New("terminal worker configuration unavailable")
-	}
-	resolved, err := filepath.EvalSymlinks(configFile)
-	if err != nil || strings.ContainsAny(resolved, " \r\n\t'\"%\\") {
-		return nil, errors.New("terminal worker configuration unavailable")
-	}
-	files := []string{configFile}
-	if resolved != configFile {
-		files = append(files, resolved)
-	}
-	user := "rdssh-" + id
-	unit := user + ".service"
-	cmd := exec.Command(tools.systemdRun, webSSHWorkerArgs(user, tools, files...)...)
+	unit := "rdssh-" + id + ".service"
+	cmd := exec.Command(tools.systemdRun, webSSHWorkerArgs(unit, tools)...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "TERM=xterm-256color", "LANG=C.UTF-8"}
 	file, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: 80, Rows: 24})
 	if err != nil {
@@ -282,7 +232,8 @@ func startWebSSHWorker(ctx context.Context, id, configPath string) (webSSHTermin
 	defer cancel()
 	for ready.Err() == nil {
 		pid, err := exec.CommandContext(ready, tools.systemctl, "show", "--value", "--property=MainPID", "--", unit).Output()
-		if err == nil && webSSHProcessUsesDynamicAccount(strings.TrimSpace(string(pid))) && webSSHOperatorEnabled() {
+		mainPID, parseErr := strconv.Atoi(strings.TrimSpace(string(pid)))
+		if err == nil && parseErr == nil && mainPID > 1 && webSSHOperatorEnabled() {
 			return t, nil
 		}
 		select {
@@ -292,53 +243,6 @@ func startWebSSHWorker(ctx context.Context, id, configPath string) (webSSHTermin
 	}
 	_ = t.Close()
 	return nil, errors.New("terminal worker did not start")
-}
-
-func webSSHProcessUsesDynamicAccount(pid string) bool {
-	if value, err := strconv.Atoi(pid); err != nil || value <= 1 {
-		return false
-	}
-	status, err := os.ReadFile(filepath.Join("/proc", pid, "status"))
-	if err != nil {
-		return false
-	}
-	return webSSHDynamicCredentials(string(status))
-}
-
-func webSSHDynamicCredentials(status string) bool {
-	var uid, gid string
-	var groups []string
-	noNewPrivs, noCaps := false, false
-	for _, line := range strings.Split(string(status), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		switch fields[0] {
-		case "Uid:":
-			uid = webSSHDynamicID(fields[1:])
-		case "Gid:":
-			gid = webSSHDynamicID(fields[1:])
-		case "Groups:":
-			groups = fields[1:]
-		case "NoNewPrivs:":
-			noNewPrivs = len(fields) == 2 && fields[1] == "1"
-		case "CapEff:":
-			noCaps = len(fields) == 2 && strings.Trim(fields[1], "0") == ""
-		}
-	}
-	return uid != "" && uid == gid && (len(groups) == 0 || len(groups) == 1 && groups[0] == gid) && noNewPrivs && noCaps
-}
-
-func webSSHDynamicID(values []string) string {
-	if len(values) != 4 || values[0] != values[1] || values[0] != values[2] || values[0] != values[3] {
-		return ""
-	}
-	id, err := strconv.Atoi(values[0])
-	if err != nil || id < 61184 || id > 65519 {
-		return ""
-	}
-	return values[0]
 }
 
 func (t *systemdTerminal) Resize(cols, rows uint16) error {

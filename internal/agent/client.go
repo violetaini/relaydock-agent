@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"crypto/ed25519"
@@ -49,7 +48,9 @@ const (
 
 // Client 表示连接主控端的 agent 客户端。
 type Client struct {
-	webSSHActive atomic.Bool
+	webSSHMu     sync.Mutex
+	webSSHCancel context.CancelFunc
+	webSSHRun    sync.Mutex
 	config       *config.Config
 	configPath   string
 	collector    *collector.Collector
@@ -2094,13 +2095,10 @@ func (c *Client) handleMessage(ctx context.Context, conn *websocket.Conn, messag
 
 	switch msg.Type {
 	case "webssh_open_v1":
-		if encrypted && c.webSSHAvailable() {
+		if encrypted {
 			var invitation webSSHInvitation
-			if json.Unmarshal(msg.Payload, &invitation) == nil && invitation.valid() && c.webSSHActive.CompareAndSwap(false, true) {
-				go func() {
-					defer c.webSSHActive.Store(false)
-					c.runWebSSH(ctx, invitation)
-				}()
+			if json.Unmarshal(msg.Payload, &invitation) == nil && invitation.valid() {
+				c.openWebSSH(ctx, invitation)
 			}
 		}
 	case WSMsgTypeCertDeploy:

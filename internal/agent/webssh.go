@@ -69,6 +69,29 @@ func (c *Client) webSSHDiagnostic() (string, string) {
 	return "ready", ""
 }
 
+func (c *Client) openWebSSH(control context.Context, invitation webSSHInvitation) {
+	if control.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(control)
+	c.webSSHMu.Lock()
+	if c.webSSHCancel != nil {
+		c.webSSHCancel()
+	}
+	c.webSSHCancel = cancel
+	c.webSSHMu.Unlock()
+
+	go func() {
+		defer cancel()
+		// Let the previous session clean up its PTY before starting the next one.
+		c.webSSHRun.Lock()
+		defer c.webSSHRun.Unlock()
+		if ctx.Err() == nil && c.webSSHAvailable() {
+			c.runWebSSH(ctx, invitation)
+		}
+	}()
+}
+
 func (c *Client) runWebSSH(control context.Context, invitation webSSHInvitation) {
 	remote, ok := webSSHURL(c.config.MasterURL)
 	if !ok || !invitation.valid() {
@@ -97,7 +120,7 @@ func (c *Client) runWebSSH(control context.Context, invitation webSSHInvitation)
 	}
 	terminal, err := startWebSSHWorker(ctx, invitation.SessionID, c.configPath)
 	if err != nil {
-		log.Printf("[WebSSH] Failed to start isolated worker: %v", err)
+		log.Printf("[WebSSH] Failed to start root terminal: %v", err)
 		return
 	}
 	defer terminal.Close()

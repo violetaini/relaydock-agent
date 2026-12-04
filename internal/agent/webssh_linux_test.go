@@ -70,8 +70,8 @@ func TestWebSSHSystemdTerminalLifecycle(t *testing.T) {
 	if err := terminal.Resize(104, 32); err != nil {
 		t.Fatal(err)
 	}
-	input := "printf 'RD%s=' 'UID'; id -u; " +
-		"test ! -r /etc/relaydock-agent/config.yaml && printf 'RD%s\\n' 'ISOLATED'; " +
+	input := "unset HISTFILE; printf 'RD%s=' 'UID'; id -u; " +
+		"printf 'RD%s=' 'CWD'; pwd; " +
 		"sleep 60 & printf 'RD%s=%s\\n' 'PID' \"$!\"\n"
 	if _, err := terminal.Write([]byte(input)); err != nil {
 		t.Fatal(err)
@@ -88,10 +88,10 @@ func TestWebSSHSystemdTerminalLifecycle(t *testing.T) {
 			}
 		}
 	}()
-	uid, pid := 0, 0
-	isolated := false
+	uid, pid := -1, 0
+	var cwd string
 	var output []string
-	for uid == 0 || pid == 0 || !isolated {
+	for uid < 0 || pid == 0 || cwd == "" {
 		select {
 		case line, open := <-lines:
 			if !open {
@@ -99,18 +99,22 @@ func TestWebSSHSystemdTerminalLifecycle(t *testing.T) {
 			}
 			output = append(output, line)
 			if _, raw, found := strings.Cut(line, "RDUID="); found {
-				uid, _ = strconv.Atoi(strings.TrimSpace(raw))
+				if value, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil {
+					uid = value
+				}
 			}
 			if _, raw, found := strings.Cut(line, "RDPID="); found {
 				pid, _ = strconv.Atoi(strings.TrimSpace(raw))
 			}
-			isolated = isolated || strings.Contains(line, "RDISOLATED")
+			if _, raw, found := strings.Cut(line, "RDCWD="); found {
+				cwd = strings.TrimSpace(raw)
+			}
 		case <-ctx.Done():
 			t.Fatalf("terminal smoke check timed out: %q", output)
 		}
 	}
-	if uid < 61184 || uid > 65519 {
-		t.Fatalf("unexpected terminal UID %d", uid)
+	if uid != 0 || cwd != "/root" {
+		t.Fatalf("expected root login in /root, got UID %d in %s", uid, cwd)
 	}
 	if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); err != nil {
 		t.Fatalf("test child wasn't running before terminal close: %v", err)
@@ -123,24 +127,6 @@ func TestWebSSHSystemdTerminalLifecycle(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("child %d survived terminal close", pid)
-}
-
-func TestWebSSHDynamicCredentialsFailClosed(t *testing.T) {
-	valid := "Uid:\t61184\t61184\t61184\t61184\nGid:\t61184\t61184\t61184\t61184\nGroups:\t61184\nCapEff:\t0000000000000000\nNoNewPrivs:\t1\n"
-	if !webSSHDynamicCredentials(valid) {
-		t.Fatal("expected dynamic sandbox credentials to pass")
-	}
-	for _, status := range []string{
-		strings.ReplaceAll(valid, "61184", "0"),
-		strings.Replace(valid, "61184", "1001", 1),
-		strings.Replace(valid, "Groups:\t61184", "Groups:\t61184 27", 1),
-		strings.Replace(valid, "NoNewPrivs:\t1", "NoNewPrivs:\t0", 1),
-		strings.Replace(valid, "0000000000000000", "0000000000000001", 1),
-	} {
-		if webSSHDynamicCredentials(status) {
-			t.Errorf("accepted unsafe status %q", status)
-		}
-	}
 }
 
 func TestWebSSHServiceUnitFromCgroup(t *testing.T) {
