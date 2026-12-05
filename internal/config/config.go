@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/violetaini/relaydock-agent/internal/constants"
 	"github.com/violetaini/relaydock-agent/internal/discovery"
+	"github.com/violetaini/relaydock-agent/internal/securechan"
 
 	"gopkg.in/yaml.v3"
 )
@@ -53,12 +55,15 @@ func (b *FlexBool) Bool(def bool) bool {
 }
 
 // Config 保存 agent 的运行配置。
+const XrayModeProbe = "probe"
+
 type Config struct {
 	MasterURL             string        `yaml:"master_url"`
 	Token                 string        `yaml:"token"`
 	ConnectionMode        string        `yaml:"connection_mode"`
 	ListenPort            string        `yaml:"listen_port"`
-	XrayMode              string        `yaml:"xray_mode"`  // "external" (default) or "embedded"
+	XrayMode              string        `yaml:"xray_mode"` // "external" (default) or "embedded"
+	PreserveXrayConfig    bool          `yaml:"preserve_xray_config"`
 	NginxMode             string        `yaml:"nginx_mode"` // "managed" (default) or "reuse_existing"
 	StealMode             string        `yaml:"steal_mode"` // "", "tunnel", "fallback"
 	XrayServers           []XrayServer  `yaml:"xray_servers"`
@@ -251,7 +256,9 @@ func (c *Config) applyDefaults() {
 		c.HidePortOnWS = &v
 	}
 
-	if len(c.XrayServers) == 0 {
+	if c.XrayMode == XrayModeProbe {
+		c.XrayServers = nil
+	} else if len(c.XrayServers) == 0 {
 		c.XrayServers = c.discoverXrayServers()
 	}
 }
@@ -273,6 +280,18 @@ func (c *Config) discoverXrayServers() []XrayServer {
 
 // 校验配置是否合法。
 func (c *Config) Validate() error {
+	if c.XrayMode == XrayModeProbe {
+		masterURL, err := url.Parse(c.MasterURL)
+		if err != nil || masterURL.Scheme != "https" || masterURL.Hostname() == "" || masterURL.User != nil {
+			return fmt.Errorf("probe mode requires an HTTPS master_url")
+		}
+		if c.ConnectionMode != "websocket" || c.Token == "" {
+			return fmt.Errorf("probe mode requires WebSocket and an enrollment token")
+		}
+		if _, err := securechan.ParsePublicKey(c.MasterPublicKey); err != nil {
+			return fmt.Errorf("probe mode requires a valid master_public_key: %w", err)
+		}
+	}
 	if c.NginxMode != constants.NginxModeManaged && c.NginxMode != constants.NginxModeReuseExisting {
 		return fmt.Errorf("nginx_mode must be %q or %q", constants.NginxModeManaged, constants.NginxModeReuseExisting)
 	}

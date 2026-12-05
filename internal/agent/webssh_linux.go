@@ -134,7 +134,7 @@ func webSSHServiceUnitFromCgroup(cgroup string) string {
 			path = line
 		}
 		base := filepath.Base(strings.TrimSpace(path))
-		if base == "relaydock-agent.service" || base == "arcway-agent.service" {
+		if base == "relaydock-agent.service" || base == "arcway-agent.service" || base == "relaydock-probe.service" {
 			return base
 		}
 	}

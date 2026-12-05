@@ -199,6 +199,10 @@ func enforceMaxLogFiles(dir, prefix string, keep int) {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "__supports-probe" {
+		return
+	}
+
 	// 隐藏子命令:供受支持的本地升级脚本读取当前版本,在替换前拒绝降级。
 	if len(os.Args) == 2 && os.Args[1] == "__version" {
 		fmt.Println(version.Version)
@@ -264,6 +268,11 @@ func main() {
 
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("Invalid config: %v", err)
+	}
+
+	if cfg.XrayMode == config.XrayModeProbe {
+		runProbe(cfg, cfgFile)
+		return
 	}
 
 	// 日志真实落地到文件 + 保留 stdout(供 systemd journald / 容器查看)。
@@ -356,24 +365,26 @@ func main() {
 		configPath := constants.DefaultXrayConfigPaths[0]
 
 		// 探测当前外置 xray 在跑哪个 config 路径 + confdir,合并迁移到 RelayDock 标准路径。
-		discovered := discovery.Discover()
-		if discovered.ConfigPath != "" && discovered.ConfigPath != configPath {
-			merged, backup, err := handler.MergeXrayConfdirInto(discovered, configPath)
-			if err != nil {
-				log.Printf("[Main] WARN: merge external xray config failed: %v", err)
-			} else {
-				log.Printf("[Main] Embedded mode: imported external xray config from %s (+%d confdir files) into %s; confdir backup: %s",
-					discovered.ConfigPath, merged, configPath, backup)
-				// 把原外置 config 归档(防止外置 xray 被误启动后又抢端口/与 RelayDock 配置漂移)
-				_ = os.Rename(discovered.ConfigPath, discovered.ConfigPath+".before-relaydock-"+time.Now().Format("20060102-150405"))
-			}
-		} else if discovered.ConfigPath == configPath && discovered.ConfDir != "" {
-			// 路径相同但有 confdir 多片,原地合并
-			merged, backup, err := handler.MergeXrayConfdirInto(discovered, configPath)
-			if err != nil {
-				log.Printf("[Main] WARN: merge confdir failed: %v", err)
-			} else if merged > 0 {
-				log.Printf("[Main] Embedded mode: merged %d confdir files into %s (backup: %s)", merged, configPath, backup)
+		if !cfg.PreserveXrayConfig {
+			discovered := discovery.Discover()
+			if discovered.ConfigPath != "" && discovered.ConfigPath != configPath {
+				merged, backup, err := handler.MergeXrayConfdirInto(discovered, configPath)
+				if err != nil {
+					log.Printf("[Main] WARN: merge external xray config failed: %v", err)
+				} else {
+					log.Printf("[Main] Embedded mode: imported external xray config from %s (+%d confdir files) into %s; confdir backup: %s",
+						discovered.ConfigPath, merged, configPath, backup)
+					// 把原外置 config 归档(防止外置 xray 被误启动后又抢端口/与 RelayDock 配置漂移)
+					_ = os.Rename(discovered.ConfigPath, discovered.ConfigPath+".before-relaydock-"+time.Now().Format("20060102-150405"))
+				}
+			} else if discovered.ConfigPath == configPath && discovered.ConfDir != "" {
+				// 路径相同但有 confdir 多片,原地合并
+				merged, backup, err := handler.MergeXrayConfdirInto(discovered, configPath)
+				if err != nil {
+					log.Printf("[Main] WARN: merge confdir failed: %v", err)
+				} else if merged > 0 {
+					log.Printf("[Main] Embedded mode: merged %d confdir files into %s (backup: %s)", merged, configPath, backup)
+				}
 			}
 		}
 

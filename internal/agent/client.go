@@ -325,13 +325,16 @@ func (c *Client) ipProbeLoop(ctx context.Context) {
 // 创建 agent 客户端。
 func NewClient(cfg *config.Config) *Client {
 	c := &Client{
-		config:          cfg,
-		collector:       collector.NewCollector(),
-		xrayServers:     cfg.XrayServers,
-		stopCh:          make(chan struct{}),
-		startTime:       time.Now(),
-		currentMode:     ModePull,
-		reconnectSignal: make(chan struct{}, 1),
+		config:           cfg,
+		collector:        collector.NewCollector(),
+		xrayServers:      cfg.XrayServers,
+		probeCollectCPU:  cfg.XrayMode == config.XrayModeProbe,
+		probeCollectMem:  cfg.XrayMode == config.XrayModeProbe,
+		probeCollectDisk: cfg.XrayMode == config.XrayModeProbe,
+		stopCh:           make(chan struct{}),
+		startTime:        time.Now(),
+		currentMode:      ModePull,
+		reconnectSignal:  make(chan struct{}, 1),
 	}
 	// httpClient 用跟 WS 同款的 v4 优先 dialer — 否则 Go 默认 dialer 在 dual-stack 主机上
 	// Happy Eyeballs 偏好 v6,HTTP heartbeat 全程走 v6 → master 看 RemoteAddr 是 v6 →
@@ -652,7 +655,9 @@ func (c *Client) connectAndRun(ctx context.Context) error {
 	}
 
 	// 异步上报扫描结果，供主控端自动同步
-	go c.sendScanResult(conn)
+	if c.config.XrayMode != config.XrayModeProbe {
+		go c.sendScanResult(conn)
+	}
 
 	return c.runMessageLoop(ctx, conn)
 }
@@ -676,8 +681,9 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 	if c.warpStatusFn != nil {
 		warpInstalled = c.warpStatusFn()
 	}
-	capabilities := advertisedCapabilities(rpcAvailable, util.SupportsAgentUninstallV2(), strings.EqualFold(c.config.XrayMode, "embedded"))
+	capabilities := advertisedCapabilities(rpcAvailable, c.config.XrayMode != config.XrayModeProbe && util.SupportsAgentUninstallV2(), strings.EqualFold(c.config.XrayMode, "embedded"))
 	capabilities["webssh_v1"] = true
+	capabilities["probe_switch_v1"] = c.probeSwitchAvailable()
 	capabilities[constants.CapabilityWebSSHFilesV1] = rpcAvailable
 	authPayload, _ := json.Marshal(map[string]any{
 		"token":               c.currentToken(),
@@ -686,6 +692,7 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 		"warp_installed":      warpInstalled,
 		"same_host_as_master": c.sameHostAsMaster(), // 主控同机 → 前端可显示「反代主控」入口
 		"agent_version":       version.Version,      // 主控经 WS auth 直接拿版本,不再反向 HTTP 拉 /api/child/system/info(端口隐身后仍可显示)
+		"xray_ready":          c.embeddedXray != nil && c.embeddedXray.IsRunning(),
 		"xray_mode":           c.config.XrayMode,    // 上报当前运行模式,主控据此校正 embedded→external 漂移
 		"capabilities":        capabilities,
 	})
@@ -969,7 +976,7 @@ func (c *Client) sendTrafficData(conn *websocket.Conn) error {
 		"stats": stats,
 		"capabilities": advertisedCapabilities(
 			c.rpcMux != nil,
-			util.SupportsAgentUninstallV2(),
+			c.config.XrayMode != config.XrayModeProbe && util.SupportsAgentUninstallV2(),
 			strings.EqualFold(c.config.XrayMode, "embedded"),
 		),
 	}
@@ -1062,6 +1069,9 @@ func (c *Client) sendHeartbeat(conn *websocket.Conn) error {
 	publicIPv4 := c.getPublicIPv4()
 	publicIPv6 := c.getPublicIPv6()
 	listenPort, _ := strconv.Atoi(c.config.ListenPort)
+	if c.config.XrayMode == config.XrayModeProbe {
+		listenPort = 0
+	}
 	warpInstalled := false
 	if c.warpStatusFn != nil {
 		warpInstalled = c.warpStatusFn()
@@ -1076,7 +1086,7 @@ func (c *Client) sendHeartbeat(conn *websocket.Conn) error {
 		"same_host_as_master": c.sameHostAsMaster(),
 		"capabilities": advertisedCapabilities(
 			c.rpcMux != nil,
-			util.SupportsAgentUninstallV2(),
+			c.config.XrayMode != config.XrayModeProbe && util.SupportsAgentUninstallV2(),
 			strings.EqualFold(c.config.XrayMode, "embedded"),
 		),
 	})
@@ -1224,6 +1234,9 @@ func (c *Client) GetEmbeddedXray() *embedded.EmbeddedXray {
 
 // 采集本机 Xray 流量指标。
 func (c *Client) collectLocalMetrics() (*collector.XrayStats, error) {
+	if c.config.XrayMode == config.XrayModeProbe {
+		return &collector.XrayStats{}, nil
+	}
 	// 嵌入模式：直接从 stats.Manager 读取
 	if c.embeddedXray != nil {
 		stats := c.embeddedXray.CollectStats()
@@ -1494,7 +1507,7 @@ func (c *Client) sendTrafficHTTP(ctx context.Context) error {
 		// xray_authorized to this fixed Agent generation.
 		"capabilities": advertisedCapabilities(
 			false,
-			util.SupportsAgentUninstallV2(),
+			c.config.XrayMode != config.XrayModeProbe && util.SupportsAgentUninstallV2(),
 			strings.EqualFold(c.config.XrayMode, "embedded"),
 		),
 		"system": map[string]int64{
@@ -1581,7 +1594,7 @@ func (c *Client) sendHeartbeatHTTP(ctx context.Context) error {
 		"public_ipv6": c.getPublicIPv6(),
 		"capabilities": advertisedCapabilities(
 			false,
-			util.SupportsAgentUninstallV2(),
+			c.config.XrayMode != config.XrayModeProbe && util.SupportsAgentUninstallV2(),
 			strings.EqualFold(c.config.XrayMode, "embedded"),
 		),
 	})
@@ -2093,7 +2106,22 @@ func (c *Client) handleMessage(ctx context.Context, conn *websocket.Conn, messag
 		return
 	}
 
+	if c.config.XrayMode == config.XrayModeProbe {
+		switch msg.Type {
+		case WSMsgTypeTokenUpdate, WSMsgTypeConfigUpdate, WSMsgTypeHeartbeatAck, "webssh_open_v1", "probe_switch_v1":
+			if !encrypted {
+				return
+			}
+		default:
+			return
+		}
+	}
+
 	switch msg.Type {
+	case "probe_switch_v1":
+		if encrypted {
+			go c.dispatchProbeSwitch(ctx, msg.Payload)
+		}
 	case "webssh_open_v1":
 		if encrypted {
 			var invitation webSSHInvitation
@@ -2627,7 +2655,7 @@ func (c *Client) sendScanResult(conn *websocket.Conn) {
 }
 
 func (c *Client) handleConfigUpdate(updates map[string]string) {
-	if nginxMode, ok := updates["nginx_mode"]; ok && nginxMode != c.config.NginxMode {
+	if nginxMode, ok := updates["nginx_mode"]; c.config.XrayMode != config.XrayModeProbe && ok && nginxMode != c.config.NginxMode {
 		switch nginxMode {
 		case constants.NginxModeManaged, constants.NginxModeReuseExisting:
 			if err := c.persistConfigField("nginx_mode", nginxMode); err != nil {
@@ -2643,7 +2671,7 @@ func (c *Client) handleConfigUpdate(updates map[string]string) {
 			log.Printf("[Agent] Ignoring invalid nginx_mode update %q", nginxMode)
 		}
 	}
-	if stealMode, ok := updates["steal_mode"]; ok && stealMode != c.config.StealMode {
+	if stealMode, ok := updates["steal_mode"]; c.config.XrayMode != config.XrayModeProbe && ok && stealMode != c.config.StealMode {
 		c.config.StealMode = stealMode
 		if err := c.persistConfigField("steal_mode", stealMode); err != nil {
 			log.Printf("[Agent] Failed to persist steal_mode: %v", err)
@@ -2688,7 +2716,7 @@ func (c *Client) handleConfigUpdate(updates map[string]string) {
 	// agent 重启后可立即重新同步。每次下发都执行回调,这样 Xray API 短暂不可用或
 	// 管理员手动启动 Xray 后都能在下一次 config_update 自动收敛。
 	// 当前值 nil(首次/未配置)视为已授权 true。
-	if raw, ok := updates["xray_authorized"]; ok {
+	if raw, ok := updates["xray_authorized"]; c.config.XrayMode != config.XrayModeProbe && ok {
 		authorized := raw == "1" || strings.EqualFold(raw, "true")
 		cur := c.config.XrayAuthorized.Bool(true)
 		if authorized != cur {
@@ -2725,13 +2753,13 @@ func (c *Client) handleProbeConfigUpdate(updates map[string]string) {
 
 	c.probeMu.Lock()
 	defer c.probeMu.Unlock()
-	if hasCPU {
+	if hasCPU && c.config.XrayMode != config.XrayModeProbe {
 		c.probeCollectCPU = updates["probe_collect_cpu"] == "1"
 	}
-	if hasMem {
+	if hasMem && c.config.XrayMode != config.XrayModeProbe {
 		c.probeCollectMem = updates["probe_collect_mem"] == "1"
 	}
-	if hasDisk {
+	if hasDisk && c.config.XrayMode != config.XrayModeProbe {
 		c.probeCollectDisk = updates["probe_collect_disk"] == "1"
 	}
 	if hasPing {

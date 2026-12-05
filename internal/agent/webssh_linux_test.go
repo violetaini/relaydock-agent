@@ -131,6 +131,7 @@ func TestWebSSHSystemdTerminalLifecycle(t *testing.T) {
 
 func TestWebSSHServiceUnitFromCgroup(t *testing.T) {
 	cases := map[string]string{
+		"0::/system.slice/relaydock-probe.service\n":                       "relaydock-probe.service",
 		"0::/system.slice/relaydock-agent.service\n":                       "relaydock-agent.service",
 		"1:name=systemd:/system.slice/arcway-agent.service":                "arcway-agent.service",
 		"0::/lxc/101/system.slice/relaydock-agent.service\n":               "relaydock-agent.service",
