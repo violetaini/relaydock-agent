@@ -44,7 +44,6 @@ func TestHTTPTrafficAdvertisesXrayAuthorizationV2(t *testing.T) {
 		wantWireGuard bool
 	}{
 		{mode: "embedded", wantWireGuard: true},
-		{mode: "external", wantWireGuard: false},
 	} {
 		t.Run(test.mode, func(t *testing.T) {
 			capabilities := make(chan map[string]bool, 1)

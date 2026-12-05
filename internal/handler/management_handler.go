@@ -186,7 +186,6 @@ type ManageHandler struct {
 	// upgrade begins. It is injectable so the refusal path stays testable
 	// without spawning the replacement script.
 	agentUpgradeReleaseResolver func(context.Context, string) (string, error)
-	externalXrayLookPath        func(string) (string, error)
 	listenPort                  int
 	portAvailabilityProbe       func(port int, networks []string) (bool, string, string)
 	xrayRunningProbe            func() bool
@@ -229,7 +228,6 @@ func NewManageHandler(configToken, restartMethod, restartCommand string) *Manage
 		inboundFirewallSync:         syncArcwayInboundFirewall,
 		agentUninstallV2Supported:   util.SupportsAgentUninstallV2,
 		agentUpgradeReleaseResolver: defaultAgentUpgradeReleaseResolver,
-		externalXrayLookPath:        exec.LookPath,
 	}
 }
 
@@ -7418,94 +7416,6 @@ func (h *ManageHandler) HandleLimiter(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{"success": true})
 }
 
-// HandleSwitchXrayMode 处理 POST /api/child/agent/switch-xray-mode。
-// 切换 xray_mode（embedded↔external），更新 config.yaml 并自重启 agent。
-func (h *ManageHandler) HandleSwitchXrayMode(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
-		return
-	}
-	if !h.authenticate(r) {
-		writeError(w, http.StatusUnauthorized, "Unauthorized")
-		return
-	}
-
-	var req struct {
-		XrayMode string `json:"xray_mode"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-	if req.XrayMode != "external" && req.XrayMode != "embedded" {
-		writeError(w, http.StatusBadRequest, "xray_mode must be 'external' or 'embedded'")
-		return
-	}
-
-	if h.configPath == "" {
-		writeError(w, http.StatusInternalServerError, "Config path not set")
-		return
-	}
-	if req.XrayMode == "external" {
-		if err := h.preflightExternalXray(); err != nil {
-			writeError(w, http.StatusConflict, err.Error())
-			return
-		}
-	}
-	h.inboundsMu.Lock()
-	defer h.inboundsMu.Unlock()
-	if err := h.ensureInboundMutationFencesLocked(); err != nil {
-		writeError(w, http.StatusConflict, "Xray mode switch blocked: "+err.Error())
-		return
-	}
-
-	// 读取当前 config.yaml
-	data, err := os.ReadFile(h.configPath)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Read config: %v", err))
-		return
-	}
-
-	// 更新 xray_mode 行
-	lines := strings.Split(string(data), "\n")
-	found := false
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "xray_mode:") {
-			lines[i] = "xray_mode: " + req.XrayMode
-			found = true
-			break
-		}
-	}
-	if !found {
-		lines = append(lines, "xray_mode: "+req.XrayMode)
-	}
-
-	if err := os.WriteFile(h.configPath, []byte(strings.Join(lines, "\n")), 0600); err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Write config: %v", err))
-		return
-	}
-	log.Printf("[Manage] Config updated: xray_mode=%s", req.XrayMode)
-
-	// 先回复成功，再延迟自重启
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"success": true,
-		"message": fmt.Sprintf("Switching to %s mode, agent restarting...", req.XrayMode),
-	})
-
-	// 刷出响应后再重启
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
-	// 不用 exec systemctl restart(同进程 fork 偶发不释放/不退出导致一个 PID 占多个端口);
-	// 直接 os.Exit,systemd Restart=always 拉起新实例读新 xray_mode。
-	go func() {
-		time.Sleep(500 * time.Millisecond)
-		log.Printf("[Manage] Exiting for xray_mode switch to %s (systemd will restart)", req.XrayMode)
-		os.Exit(0)
-	}()
-}
-
 // HandleSwitchListenPort 处理 POST /api/child/agent/switch-listen-port。
 // 改 config.yaml 的 listen_port + 重启 agent。重启后 agent 用新端口监听,
 // 主控下次重连按 server.ListenPort 自动用新端口。
@@ -7718,19 +7628,6 @@ func sameMasterURL(left, right string) bool {
 	normalizedLeft, leftErr := normalizeMasterURL(left)
 	normalizedRight, rightErr := normalizeMasterURL(right)
 	return leftErr == nil && rightErr == nil && normalizedLeft == normalizedRight
-}
-
-// preflightExternalXray only verifies that the user-managed binary exists.
-// Installation is intentionally restricted to the explicit quick-install API.
-func (h *ManageHandler) preflightExternalXray() error {
-	lookPath := h.externalXrayLookPath
-	if lookPath == nil {
-		lookPath = exec.LookPath
-	}
-	if _, err := lookPath("xray"); err != nil {
-		return fmt.Errorf("external Xray is not installed; install it explicitly before switching modes")
-	}
-	return nil
 }
 
 // ClassifyRulePriority 把单条 routing rule 按 marktag/outboundTag 归类成优先级,数字越小越靠前:

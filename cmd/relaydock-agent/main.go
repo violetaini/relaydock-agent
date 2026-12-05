@@ -333,19 +333,9 @@ func main() {
 	lineSpeedService := linespeed.New(warpWorkDir)
 	lineSpeedHandler := handler.NewLineSpeedHandler(manageHandler, lineSpeedService)
 
-	// geoip.dat / geosite.dat 不分 mode 都要准备好 — 主控的 xray test-config 在 external mode
-	// 下若 LookPath("xray") 失败(典型: xray 还在 install 流程中)会 fallback 走 xray-core 库
-	// "open /usr/local/bin/geoip.dat: no such file or directory",主控首次 auto-deploy
-	// tunnel 配置直接失败。external mode 异步下载(不阻塞 agent 启动,有就跳过);
-	// embedded mode 必须同步 — 内嵌 xray instance.New 会预解析 routing,无 dat 就 panic,
-	// 同步那段在下面 embedded 分支里另起调用。
-	if cfg.XrayMode != "embedded" {
-		go ensureGeoData()
-	}
-
 	// 面板托管入站授权:主控上次判定本机的 RelayDock 托管入站是否可用。未授权时主控下发
 	// xray_authorized=0 并由 agent 落盘。
-	// 该状态只暂停 RelayDock 自己拥有的 inbound,绝不通过停整台 Xray 影响用户的外部配置;
+	// 该状态只暂停 RelayDock 自己拥有的 inbound,绝不通过停整台 Xray 影响内嵌服务;
 	// 连上主控后由 handleConfigUpdate 的 xray_authorized 分支再次校正和重试运行时同步。
 	xrayAuthorized := cfg.XrayAuthorized.Bool(true)
 	manageHandler.SetInitialXrayAuthorization(xrayAuthorized)
@@ -426,22 +416,6 @@ func main() {
 		} else {
 			manageHandler.SetEmbeddedXray(embeddedXray)
 		}
-	}
-
-	// 外部模式：启动时自动检测并补全 xray 配置
-	if embeddedXray == nil && !xrayAuthorized {
-		// Do not stop or restart an externally managed Xray merely because its
-		// panel-managed RelayDock inbound authorization is disabled. Runtime synchronization below
-		// removes only fenced RelayDock inbounds after normal startup setup.
-		log.Printf("[Main] 面板托管入站未获授权,保留外置 xray 服务并跳过自动配置重启")
-	} else if embeddedXray == nil && pendingInboundRecovery {
-		log.Printf("[Main] Pending inbound mutation detected; leaving external Xray untouched until explicit recovery")
-	} else if embeddedXray == nil {
-		// External Xray can be intentionally stopped or may host user-managed
-		// inbounds. Agent boot must not silently rewrite its config and restart
-		// it just to add RelayDock defaults; explicit panel configuration actions
-		// remain responsible for those changes.
-		log.Printf("[Main] External Xray startup leaves the existing configuration and process state unchanged")
 	}
 
 	// Embedded Xray owns its standard config path, so normalize missing tags

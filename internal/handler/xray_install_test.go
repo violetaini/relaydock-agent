@@ -126,7 +126,6 @@ func TestSystemInfoAdvertisesXrayVersionSelection(t *testing.T) {
 		wantWireGuard bool
 	}{
 		{mode: "embedded", wantWireGuard: true},
-		{mode: "external", wantWireGuard: false},
 	} {
 		t.Run(test.mode, func(t *testing.T) {
 			handler := NewManageHandler("", "", "")

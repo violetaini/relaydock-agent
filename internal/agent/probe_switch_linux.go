@@ -17,34 +17,84 @@ import (
 	"strings"
 	"time"
 
+	"github.com/violetaini/relaydock-agent/internal/constants"
 	"github.com/violetaini/relaydock-agent/internal/securechan"
 )
 
 const probeSwitchUnit = "relaydock-probe-switch.service"
 
+func canonicalProbeSwitchConfigPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return filepath.Clean(trimmed)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(abs)
+}
+
+func probeSwitchTargets(xrayMode string) (unit, configPath string, ok bool) {
+	switch xrayMode {
+	case "probe":
+		return "relaydock-probe.service", "/opt/relaydock-probe/config.yaml", true
+	case "embedded":
+		return "relaydock-agent.service", "/etc/relaydock-agent/config.yaml", true
+	default:
+		return "", "", false
+	}
+}
+
 func (c *Client) probeSwitchAvailable() bool {
-	if os.Geteuid() != 0 || c.masterPubKey == nil {
-		return false
+	ready, _ := c.probeSwitchDiagnostic()
+	return ready
+}
+
+func (c *Client) probeSwitchDiagnostic() (bool, string) {
+	if os.Geteuid() != 0 {
+		return false, "not_root"
+	}
+	if c.masterPubKey == nil {
+		return false, "master_public_key_missing"
 	}
 	if _, ok := webSSHURL(c.config.MasterURL); !ok {
-		return false
+		return false, "master_url_not_https"
 	}
-	unit := "relaydock-agent.service"
-	configPath := "/etc/relaydock-agent/config.yaml"
-	switch c.config.XrayMode {
-	case "probe":
-		unit = "relaydock-probe.service"
-		configPath = "/opt/relaydock-probe/config.yaml"
-	case "embedded":
-	default:
-		return false
+	unit, configPath, ok := probeSwitchTargets(c.config.XrayMode)
+	if !ok {
+		return false, "unsupported_xray_mode"
 	}
-	if c.config.ConnectionMode != string(ModeWebSocket) || filepath.Clean(c.configPath) != configPath {
-		return false
+	if c.config.ConnectionMode != string(ModeWebSocket) &&
+		!(c.config.ConnectionMode == constants.ConnectionModeAuto && c.GetCurrentMode() == ModeWebSocket) {
+		return false, "connection_mode_not_websocket"
+	}
+	if canonicalProbeSwitchConfigPath(c.configPath) != canonicalProbeSwitchConfigPath(configPath) {
+		return false, "config_path_mismatch"
+	}
+	if st, err := os.Stat("/run/systemd/system"); err != nil || !st.IsDir() {
+		return false, "systemd_not_running"
 	}
 	group, err := os.ReadFile("/proc/self/cgroup")
-	return err == nil && webSSHServiceUnitFromCgroup(string(group)) == unit &&
-		resolveTrustedExecutable("/usr/bin/systemd-run", "/bin/systemd-run") != ""
+	if err != nil {
+		return false, "systemd_unit_unknown"
+	}
+	if actual := webSSHServiceUnitFromCgroup(string(group)); actual != unit {
+		if actual != "" {
+			return false, "service_unit_mismatch:" + actual
+		}
+		return false, "systemd_unit_mismatch"
+	}
+	if resolveTrustedExecutable("/usr/bin/systemd-run", "/bin/systemd-run") == "" {
+		return false, "missing_systemd_run"
+	}
+	if resolveTrustedExecutable("/usr/bin/bash", "/bin/bash") == "" {
+		return false, "missing_bash"
+	}
+	return true, ""
 }
 
 func (c *Client) dispatchProbeSwitch(ctx context.Context, payload json.RawMessage) {

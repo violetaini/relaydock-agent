@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,77 +22,6 @@ import (
 
 	"github.com/violetaini/relaydock-agent/internal/discovery"
 )
-
-type takeoverExternalXrayResp struct {
-	Success     bool   `json:"success"`
-	Detected    bool   `json:"detected"`     // 是否检测到正在跑的外置 xray(及配置路径)
-	ConfigPath  string `json:"config_path"`  // 合并后写入的 config 路径
-	ConfDir     string `json:"conf_dir"`     // 检测到的 confdir(可能为空)
-	MergedFiles int    `json:"merged_files"` // confdir 下被合并的 *.json 数量
-	BackupDir   string `json:"backup_dir"`   // confdir 备份位置(<confdir>/.relaydock-bak-<ts>)
-	Restarted   bool   `json:"restarted"`    // xray 是否重启成功
-	Message     string `json:"message"`
-}
-
-// HandleTakeoverExternalXray 由主控调用,触发"合并 confdir + 重启"动作。
-func (h *ManageHandler) HandleTakeoverExternalXray(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
-		return
-	}
-	h.inboundsMu.Lock()
-	defer h.inboundsMu.Unlock()
-	if err := h.ensureInboundMutationFencesLocked(); err != nil {
-		writeError(w, http.StatusConflict, "Xray takeover blocked: "+err.Error())
-		return
-	}
-
-	paths := discovery.Discover()
-	if paths.ConfigPath == "" && paths.ConfDir == "" {
-		writeJSON(w, http.StatusOK, takeoverExternalXrayResp{
-			Success:  true,
-			Detected: false,
-			Message:  "未检测到外置 xray(无运行进程 / 无 systemd unit / 无静态 config)",
-		})
-		return
-	}
-
-	configPath := paths.ConfigPath
-	if configPath == "" {
-		writeJSON(w, http.StatusOK, takeoverExternalXrayResp{
-			Success:  true,
-			Detected: true,
-			ConfDir:  paths.ConfDir,
-			Message:  "只检测到 confdir 没有主 config,跳过合并(罕见情形,请人工确认)",
-		})
-		return
-	}
-
-	mergedCount, backupDir, err := MergeXrayConfdirInto(paths, configPath)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	// 重启 xray(embedded 模式走 embedded restart;external 走 systemctl 等)
-	restartErr := h.restartXrayLocked()
-	resp := takeoverExternalXrayResp{
-		Success:     true,
-		Detected:    true,
-		ConfigPath:  configPath,
-		ConfDir:     paths.ConfDir,
-		MergedFiles: mergedCount,
-		BackupDir:   backupDir,
-		Restarted:   restartErr == nil,
-	}
-	if restartErr != nil {
-		resp.Message = fmt.Sprintf("合并完成但重启 xray 失败: %v", restartErr)
-	} else {
-		resp.Message = fmt.Sprintf("合并 %d 个 conf 文件 → %s,xray 已重启", mergedCount, configPath)
-	}
-	log.Printf("[TakeoverXray] %s", resp.Message)
-	writeJSON(w, http.StatusOK, resp)
-}
 
 // MergeXrayConfdirInto reads paths.ConfigPath (must exist), merges every *.json
 // inside paths.ConfDir (alphabetical) on top following xray's merge semantics,

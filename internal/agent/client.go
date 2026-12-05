@@ -683,7 +683,8 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 	}
 	capabilities := advertisedCapabilities(rpcAvailable, c.config.XrayMode != config.XrayModeProbe && util.SupportsAgentUninstallV2(), strings.EqualFold(c.config.XrayMode, "embedded"))
 	capabilities["webssh_v1"] = true
-	capabilities["probe_switch_v1"] = c.probeSwitchAvailable()
+	probeSwitchReady, probeSwitchReason := c.probeSwitchDiagnostic()
+	capabilities["probe_switch_v1"] = probeSwitchReady
 	capabilities[constants.CapabilityWebSSHFilesV1] = rpcAvailable
 	authPayload, _ := json.Marshal(map[string]any{
 		"token":               c.currentToken(),
@@ -694,6 +695,7 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 		"agent_version":       version.Version,      // 主控经 WS auth 直接拿版本,不再反向 HTTP 拉 /api/child/system/info(端口隐身后仍可显示)
 		"xray_ready":          c.embeddedXray != nil && c.embeddedXray.IsRunning(),
 		"xray_mode":           c.config.XrayMode,    // 上报当前运行模式,主控据此校正 embedded→external 漂移
+		"probe_switch_detail": probeSwitchReason,
 		"capabilities":        capabilities,
 	})
 

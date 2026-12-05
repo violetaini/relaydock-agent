@@ -11,7 +11,7 @@ import (
 
 func TestHandleTokenUpdatePersistsConfigToken(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(configPath, []byte("master_url: \"https://example.com\"\ntoken: \"old-token\"\nxray_mode: external\n"), 0600); err != nil {
+	if err := os.WriteFile(configPath, []byte("master_url: \"https://example.com\"\ntoken: \"old-token\"\nxray_mode: embedded\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 
