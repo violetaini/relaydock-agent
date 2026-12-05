@@ -244,7 +244,8 @@ func (h *ManageHandler) handleWebSSHFileDelete(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if cleanPath == "/" || cleanPath == "/root" || cleanPath == "/etc" || cleanPath == "/usr" || cleanPath == "/var" || cleanPath == "/bin" {
+	switch cleanPath {
+	case "/", "/root", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/home":
 		writeError(w, http.StatusBadRequest, "refusing to delete critical system root path")
 		return
 	}
