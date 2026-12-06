@@ -2812,52 +2812,74 @@ func (c *Client) collectProbeSysMetrics() *ProbeSysMetrics {
 	return &m
 }
 
-// probeLatestPingSnapshot 读最近一轮 ping 结果(供 traffic tick 带走)。
-//
-// 同一轮结果只上报一次:traffic tick 是 5s 一次,ping 间隔默认更长,不去重的话
-// 同一份结果会被重复 ingest 十几次 —— 主控那边的 ring 会被重复点填满(有效窗口缩水),
-// 丢包率的分母也跟着虚增。
+// probeLatestPingSnapshot 读并清空待上报的 ping 样本(供 traffic tick 带走)。
 func (c *Client) probeLatestPingSnapshot() []ProbeLatencySample {
 	c.probeMu.Lock()
 	defer c.probeMu.Unlock()
 	if !c.probeCollectPing || len(c.probeLatestPing) == 0 {
 		return nil
 	}
-	if c.probeLatestPingSentAt == c.probeLatestPingAt {
-		return nil // 这一轮已经报过了
-	}
-	c.probeLatestPingSentAt = c.probeLatestPingAt
 	out := make([]ProbeLatencySample, len(c.probeLatestPing))
 	copy(out, c.probeLatestPing)
+	c.probeLatestPing = nil
+	c.probeLatestPingSentAt = c.probeLatestPingAt
 	return out
 }
 
-// runProbePingLoop 独立 goroutine:按 probePingIntMs 周期性 ping 目标,结果写 probeLatestPing。
-// 与 traffic tick 解耦,避免每次 traffic tick 同步阻塞在 N 个 TCP 拨测上。
+// runProbePingLoop 独立 goroutine:支持按每个任务独立 interval_sec(秒)调度探测。
+// 与 traffic tick 解耦,避免每次 traffic tick 同步阻塞在 N 个网络拨测上。
 func (c *Client) runProbePingLoop() {
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
+	lastRun := make(map[string]time.Time)
 	for {
 		select {
 		case <-c.stopCh:
 			return
-		case <-ticker.C:
+		case now := <-ticker.C:
 			c.probeMu.Lock()
 			on := c.probeCollectPing
-			targets := c.probePingTargets
-			interval := c.probePingIntMs
+			targets := append([]ProbePingTarget(nil), c.probePingTargets...)
+			defaultIntMs := c.probePingIntMs
 			c.probeMu.Unlock()
-			if interval >= 2000 {
-				ticker.Reset(time.Duration(interval) * time.Millisecond)
-			}
 			if !on || len(targets) == 0 {
+				if len(lastRun) > 0 {
+					clear(lastRun)
+				}
 				continue
 			}
-			samples := probeRegions(targets)
+			if defaultIntMs < 3000 {
+				defaultIntMs = 60000
+			}
+			activeKeys := make(map[string]struct{}, len(targets))
+			var due []ProbePingTarget
+			for _, t := range targets {
+				activeKeys[t.Key] = struct{}{}
+				iv := time.Duration(defaultIntMs) * time.Millisecond
+				if t.IntervalSec >= 3 {
+					iv = time.Duration(t.IntervalSec) * time.Second
+				}
+				if prev, ok := lastRun[t.Key]; !ok || now.Sub(prev) >= iv {
+					lastRun[t.Key] = now
+					due = append(due, t)
+				}
+			}
+			for k := range lastRun {
+				if _, ok := activeKeys[k]; !ok {
+					delete(lastRun, k)
+				}
+			}
+			if len(due) == 0 {
+				continue
+			}
+			samples := probeRegions(due)
 			c.probeMu.Lock()
-			c.probeLatestPing = samples
+			c.probeLatestPing = append(c.probeLatestPing, samples...)
+			if len(c.probeLatestPing) > 128 {
+				c.probeLatestPing = c.probeLatestPing[len(c.probeLatestPing)-128:]
+			}
 			if len(samples) > 0 {
-				c.probeLatestPingAt = samples[0].At // 整轮同一个 At
+				c.probeLatestPingAt = samples[len(samples)-1].At
 			}
 			c.probeMu.Unlock()
 		}
