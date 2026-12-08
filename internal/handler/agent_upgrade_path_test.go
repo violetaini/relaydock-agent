@@ -60,3 +60,12 @@ func TestAgentUpgradeUsesRunningExecutablePath(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveAgentSelfExecPathStripsDeletedSuffix(t *testing.T) {
+	if got := resolveAgentSelfExecPath("/usr/local/bin/relaydock-agent (deleted)"); got != "/usr/local/bin/relaydock-agent" {
+		t.Fatalf("resolveAgentSelfExecPath = %q, want %q", got, "/usr/local/bin/relaydock-agent")
+	}
+	if got := resolveAgentSelfExecPath("/opt/relaydock-agent/bin/relaydock-agent"); got != "/opt/relaydock-agent/bin/relaydock-agent" {
+		t.Fatalf("resolveAgentSelfExecPath = %q", got)
+	}
+}

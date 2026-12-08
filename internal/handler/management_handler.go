@@ -7175,6 +7175,17 @@ func resolveAgentUpgradeRelease(ctx context.Context, client *http.Client, releas
 	return "v" + latestVersion, nil
 }
 
+func resolveAgentSelfExecPath(preCapturedPath string) string {
+	path := strings.TrimSuffix(strings.TrimSpace(preCapturedPath), " (deleted)")
+	if path != "" {
+		return path
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		return strings.TrimSuffix(exe, " (deleted)")
+	}
+	return "/usr/local/bin/relaydock-agent"
+}
+
 func (h *ManageHandler) HandleAgentUpgradeStream(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
@@ -7249,12 +7260,11 @@ func (h *ManageHandler) HandleAgentUpgradeStream(w http.ResponseWriter, r *http.
 	//     已经是升级的预期行为。
 	//
 	// 500ms 让 SSE complete 真的送到客户端。失败兜底 os.Exit。
-	go func() {
+	go func(preCapturedSelfPath string) {
 		time.Sleep(500 * time.Millisecond)
-		binPath, err := os.Executable()
-		if err != nil || binPath == "" {
-			binPath = "/usr/local/bin/relaydock-agent"
-		}
+		// 必须复用脚本替换前获取到的 selfPath：在 Linux 上 mv 原子替换当前二进制后，
+		// /proc/self/exe 会变成 "... (deleted)"，再次调 os.Executable() 会返回失效路径导致 syscall.Exec ENOENT。
+		binPath := resolveAgentSelfExecPath(preCapturedSelfPath)
 		log.Printf("[Manage] Self-exec %s after upgrade (PID unchanged, no supervisor restart needed)", binPath)
 		if execErr := syscall.Exec(binPath, os.Args, os.Environ()); execErr != nil {
 			// 极端情况(binary 被删 / 权限错误)走老退出路径让 supervisor 拉起
@@ -7263,7 +7273,7 @@ func (h *ManageHandler) HandleAgentUpgradeStream(w http.ResponseWriter, r *http.
 		}
 		// 正常情况下 syscall.Exec 永远不返回。代码到这里说明返回 nil 又没 exec 成功(几乎不可能),兜底退出。
 		os.Exit(0)
-	}()
+	}(selfPath)
 }
 
 // someoneWillRestartAgent 判断当前 agent 退出后是否有外部 supervisor 会自动拉起新进程。

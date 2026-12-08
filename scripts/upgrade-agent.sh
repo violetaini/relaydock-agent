@@ -112,18 +112,17 @@ PATH_SUFFIX="releases/download/v${TARGET_VERSION}/relaydock-agent-linux-${ARCH_N
 # ghproxy/gh-proxy(v4+v6 双栈反代)。
 MIRRORS=(
     "https://github.com/${REPO}/${PATH_SUFFIX}"
-    "https://gh-proxy.com/https://github.com/${REPO}/${PATH_SUFFIX}"
-    "https://mirror.ghproxy.com/https://github.com/${REPO}/${PATH_SUFFIX}"
+    "https://ghfast.top/https://github.com/${REPO}/${PATH_SUFFIX}"
 )
 download_ok=0
 for URL in "${MIRRORS[@]}"; do
     log "下载 $URL ..."
     if command -v curl >/dev/null 2>&1; then
-        if curl -fsSL --connect-timeout 10 --max-time 180 -o "$TMP" "$URL"; then
+        if curl -fsSL --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 180 -o "$TMP" "$URL"; then
             download_ok=1; break
         fi
     elif command -v wget >/dev/null 2>&1; then
-        if wget -q --connect-timeout=10 --read-timeout=180 -O "$TMP" "$URL"; then
+        if wget -q --tries=3 --connect-timeout=10 --read-timeout=180 -O "$TMP" "$URL"; then
             download_ok=1; break
         fi
     else

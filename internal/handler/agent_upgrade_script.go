@@ -27,8 +27,7 @@ esac
 # 非超时)后降级到 ghproxy / gh-proxy(v4+v6 双栈反代)。
 MIRRORS=(
     "https://github.com/violetaini/relaydock-agent/releases/download/__AGENT_RELEASE_TAG__/relaydock-agent-linux-${ARCH_NAME}"
-    "https://gh-proxy.com/https://github.com/violetaini/relaydock-agent/releases/download/__AGENT_RELEASE_TAG__/relaydock-agent-linux-${ARCH_NAME}"
-    "https://mirror.ghproxy.com/https://github.com/violetaini/relaydock-agent/releases/download/__AGENT_RELEASE_TAG__/relaydock-agent-linux-${ARCH_NAME}"
+    "https://ghfast.top/https://github.com/violetaini/relaydock-agent/releases/download/__AGENT_RELEASE_TAG__/relaydock-agent-linux-${ARCH_NAME}"
 )
 # 优先 curl,没有就用 wget;两者都没就按发行版包管理器装一个 — 跟 install.sh 同款逻辑
 if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
@@ -54,9 +53,9 @@ fi
 # --connect-timeout TCP 握手最长 10s;--max-time 整个传输上限 180s — 镜像偶发卡死时,不加 max-time 会无声 hang。
 dl() { # dl <url> <outfile>
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 10 --max-time 180 -o "$2" "$1"
+        curl -fsSL --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 180 -o "$2" "$1"
     else
-        wget -q --connect-timeout=10 --read-timeout=180 -O "$2" "$1"
+        wget -q --tries=3 --connect-timeout=10 --read-timeout=180 -O "$2" "$1"
     fi
 }
 # 二进制与同名 .sig 签名必须来自【同一镜像】,两者都成功才算该镜像可用。
