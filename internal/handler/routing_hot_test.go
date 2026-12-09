@@ -95,6 +95,19 @@ func TestSetHotPersistsStoppedXrayWithoutStartingIt(t *testing.T) {
 		"inbounds": []interface{}{},
 		"routing":  map[string]interface{}{"rules": []interface{}{}},
 	})
+	invalid := httptest.NewRecorder()
+	handler.manageRouting(invalid, httptest.NewRequest(http.MethodPost, "/api/child/routing",
+		strings.NewReader(`{"action":"set_hot","routing":{"rules":[{"type":"field","outboundTag":"IPv4"}]}}`)))
+	if invalid.Code != http.StatusBadRequest || !strings.Contains(invalid.Body.String(), "routing rule #1 is missing match conditions") {
+		t.Fatalf("outbound-only rule returned %d: %s", invalid.Code, invalid.Body.String())
+	}
+	original, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(original), "IPv4") {
+		t.Fatalf("invalid rule was persisted: %s", original)
+	}
 	body := `{"action":"set_hot","routing":{"rules":[{"type":"field","domain":["example.com"],"outboundTag":"direct"}]}}`
 	request := httptest.NewRequest(http.MethodPost, "/api/child/routing", strings.NewReader(body))
 	response := httptest.NewRecorder()
@@ -116,6 +129,19 @@ func TestSetHotPersistsStoppedXrayWithoutStartingIt(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "example.com") {
 		t.Fatalf("routing was not persisted: %s", data)
+	}
+}
+
+func TestApplyRoutingRulesHotRejectsEmptyMatchBeforeRuntimeUpdate(t *testing.T) {
+	client := &recordingRoutingClient{}
+	rule := map[string]interface{}{"type": "field", "outboundTag": "IPv4"}
+	routing := map[string]interface{}{"rules": []interface{}{rule}}
+	if err := applyRoutingRulesHot(context.Background(), client, routing); !errors.Is(err, errRoutingNoMatch) || client.request != nil {
+		t.Fatalf("invalid rule touched runtime or returned wrong error: %v", err)
+	}
+	rule["network"] = "tcp,udp"
+	if err := applyRoutingRulesHot(context.Background(), client, routing); err != nil || client.request == nil {
+		t.Fatalf("TCP and UDP fallback did not reach runtime: %v", err)
 	}
 }
 

@@ -47,7 +47,7 @@ jobs:
           go mod verify
           go list -m -f 'Official Xray module: {{.Path}} {{.Version}}' github.com/xtls/xray-core
 
-      - name: Test upgrade path and downgrade guards
+      - name: Test upgrade and routing validation
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: |
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
@@ -58,7 +58,7 @@ jobs:
               exit 1
             fi
           fi
-          go test ./internal/handler -run 'AgentUpgrade' -count=1
+          go test ./internal/handler -run 'AgentUpgrade|TestSetHot|TestApplyRoutingRulesHot' -count=1
 
       - name: Build
         env:

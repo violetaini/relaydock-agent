@@ -4746,17 +4746,9 @@ func ensureAPIRoutingService(config map[string]interface{}) bool {
 }
 
 func applyRoutingRulesHot(ctx context.Context, routingClient routercommand.RoutingServiceClient, routing map[string]interface{}) error {
-	raw, err := json.Marshal(routing)
+	built, err := buildHotRoutingConfig(routing)
 	if err != nil {
-		return fmt.Errorf("marshal routing config: %w", err)
-	}
-	var routingConfig conf.RouterConfig
-	if err := json.Unmarshal(raw, &routingConfig); err != nil {
-		return fmt.Errorf("decode routing config: %w", err)
-	}
-	built, err := routingConfig.Build()
-	if err != nil {
-		return fmt.Errorf("build routing config: %w", err)
+		return err
 	}
 	return applyBuiltRoutingConfigHot(ctx, routingClient, built, defaultXrayRoutingAddRuleMaxBytes)
 }
@@ -4938,6 +4930,11 @@ func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if hotReplace {
+		built, err := buildHotRoutingConfig(req.Routing)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid routing config: %v", err))
+			return
+		}
 		status := h.currentXrayStatusLocked()
 		if status == nil || !status.Running {
 			newContent, err := json.MarshalIndent(config, "", "  ")
@@ -4969,16 +4966,16 @@ func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer clients.Connection.Close()
-		if err := applyRoutingRulesHot(ctx, clients.Routing, req.Routing); err != nil {
+		if err := applyBuiltRoutingConfigHot(ctx, clients.Routing, built, defaultXrayRoutingAddRuleMaxBytes); err != nil {
 			if !isRoutingServiceUnavailableError(err) {
 				rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 30*time.Second)
 				rollbackErr := applyRoutingRulesHot(rollbackCtx, clients.Routing, originalRouting)
 				cancelRollback()
 				if rollbackErr != nil {
-					writeError(w, http.StatusConflict, fmt.Sprintf("Failed to hot-apply routing rules (upgrade the Xray core if AddRule is unavailable): %v; runtime rollback failed: %v", err, rollbackErr))
+					writeError(w, http.StatusConflict, fmt.Sprintf("Failed to hot-apply routing rules: %v; runtime rollback failed: %v", err, rollbackErr))
 					return
 				}
-				writeError(w, http.StatusConflict, fmt.Sprintf("Failed to hot-apply routing rules (upgrade the Xray core if AddRule is unavailable): %v", err))
+				writeError(w, http.StatusConflict, fmt.Sprintf("Failed to hot-apply routing rules: %v", err))
 				return
 			}
 			// 旧配置或导入配置可能未在 api.services 中启用 RoutingService；自动补全并回退到重启 Xray 生效，之后即可热更新。
