@@ -272,11 +272,16 @@ func (c *Client) ipProbeLoop(ctx context.Context) {
 		// 否则缓存一旦写上就永远不变,换 IP 后心跳上报的 public_ipv4 还是老值,
 		// master 入库老 IP → 反向请求全失败 → master 看不到 agent 上线。
 		// detect 失败(返回空)时保留旧值,避免临时探测失败把缓存清空。
-		newV4 := c.detectPublicIPv4()
+		newV4, newV6 := readOpenWrtWANAddresses(ctx)
+		if newV4 == "" {
+			newV4 = c.detectPublicIPv4()
+		}
 		if newV4 == "" {
 			newV4 = curV4
 		}
-		newV6 := c.detectPublicIPv6()
+		if newV6 == "" {
+			newV6 = c.detectPublicIPv6()
+		}
 		if newV6 == "" {
 			newV6 = curV6
 		}

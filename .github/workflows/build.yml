@@ -59,6 +59,7 @@ jobs:
             fi
           fi
           go test ./internal/handler -run 'AgentUpgrade|TestSetHot|TestApplyRoutingRulesHot|TestPortableWSS' -count=1
+          go test ./internal/agent -run 'TestOpenWrtWAN|TestWebSSH' -count=1
 
       - name: Build
         env:
