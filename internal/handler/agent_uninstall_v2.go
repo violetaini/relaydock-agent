@@ -17,6 +17,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/violetaini/relaydock-agent/internal/util"
 )
 
 const agentUninstallCallbackPath = "/api/remote/agent/uninstall-complete"
@@ -919,7 +921,7 @@ func (l realAgentUninstallLauncher) Launch(ctx context.Context, scriptPath, stat
 	if err != nil {
 		return err
 	}
-	return startDetached(nohupPath, append([]string{timeoutPath}, runnerArgs...), &syscall.SysProcAttr{Setsid: true})
+	return startDetached(nohupPath, append([]string{timeoutPath}, runnerArgs...), util.DetachedProcessAttributes())
 }
 
 func startDetachedAgentUninstall(name string, args []string, sysProcAttr *syscall.SysProcAttr) error {

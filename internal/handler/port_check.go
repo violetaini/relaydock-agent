@@ -1,10 +1,10 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -294,7 +294,7 @@ func probeTCPAvailable(port int) (bool, string) {
 		{network: "tcp4", addr: fmt.Sprintf("0.0.0.0:%d", port)},
 		{network: "tcp6", addr: fmt.Sprintf("[::]:%d", port)},
 	} {
-		ln, err := net.Listen(candidate.network, candidate.addr)
+		ln, err := hostPortProbe.Listen(context.Background(), candidate.network, candidate.addr)
 		if err == nil {
 			_ = ln.Close()
 			continue
@@ -315,7 +315,7 @@ func probeUDPAvailable(port int) (bool, string) {
 		{network: "udp4", addr: fmt.Sprintf("0.0.0.0:%d", port)},
 		{network: "udp6", addr: fmt.Sprintf("[::]:%d", port)},
 	} {
-		pc, err := net.ListenPacket(candidate.network, candidate.addr)
+		pc, err := hostPortProbe.ListenPacket(context.Background(), candidate.network, candidate.addr)
 		if err == nil {
 			_ = pc.Close()
 			continue

@@ -25,7 +25,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/violetaini/relaydock-agent/internal/constants"
@@ -1066,6 +1065,9 @@ func (h *ManageHandler) getXrayStatus() *ServiceStatus {
 }
 
 func (h *ManageHandler) getNginxStatus() *ServiceStatus {
+	if util.IsPortableAgent() {
+		return &ServiceStatus{}
+	}
 	status := &ServiceStatus{}
 
 	// 先查 PATH，再查编译安装路径
@@ -1180,6 +1182,10 @@ func (h *ManageHandler) HandleServiceControl(w http.ResponseWriter, r *http.Requ
 
 	if req.Service != "xray" && req.Service != "nginx" {
 		writeError(w, http.StatusBadRequest, "Invalid service. Must be 'xray' or 'nginx'")
+		return
+	}
+	if req.Service == "nginx" && util.IsPortableAgent() {
+		writeError(w, http.StatusNotImplemented, "Portable Agent manages its embedded Xray core only")
 		return
 	}
 
@@ -2254,7 +2260,7 @@ func (h *ManageHandler) HandleSystemInfo(w http.ResponseWriter, r *http.Request)
 		"agent_version": version.Version, // 主控用这个对比 GitHub latest tag 决定是否提示升级
 		"capabilities": map[string]bool{
 			constants.CapabilityAgentUninstallV2:       h.supportsAgentUninstallV2(),
-			constants.CapabilityXrayVersionSelectV1:    true,
+			constants.CapabilityXrayVersionSelectV1:    !util.IsPortableAgent(),
 			constants.CapabilityXrayAuthorizationV2:    true,
 			constants.CapabilityWireGuardPeerUsersV1:   strings.EqualFold(h.xrayMode, "embedded"),
 			constants.CapabilityLimiterDeniedV1:        true,
@@ -7263,7 +7269,7 @@ func (h *ManageHandler) HandleAgentUpgradeStream(w http.ResponseWriter, r *http.
 		// /proc/self/exe 会变成 "... (deleted)"，再次调 os.Executable() 会返回失效路径导致 syscall.Exec ENOENT。
 		binPath := resolveAgentSelfExecPath(preCapturedSelfPath)
 		log.Printf("[Manage] Self-exec %s after upgrade (PID unchanged, no supervisor restart needed)", binPath)
-		if execErr := syscall.Exec(binPath, os.Args, os.Environ()); execErr != nil {
+		if execErr := util.ReplaceCurrentProcess(binPath, os.Args, os.Environ()); execErr != nil {
 			// 极端情况(binary 被删 / 权限错误)走老退出路径让 supervisor 拉起
 			log.Printf("[Manage] Self-exec failed: %v; falling back to exit and let supervisor restart", execErr)
 			os.Exit(0)
@@ -7316,7 +7322,7 @@ func scheduleSelfRespawn() {
 	}
 	script := "sleep 2; exec " + strings.Join(quoted, " ")
 	cmd := exec.Command("/bin/sh", "-c", script)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.SysProcAttr = util.DetachedProcessAttributes()
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil

@@ -5,6 +5,11 @@ import (
 	"strings"
 )
 
+var portableAgent bool
+
+func EnablePortableAgent()  { portableAgent = true }
+func IsPortableAgent() bool { return portableAgent }
+
 // IsDocker 探测当前是否在 Docker 容器内。
 // 完全复用 RelayDock 主控 internal/handler/update.go:isDocker 的 3 重检测逻辑。
 //
@@ -27,6 +32,9 @@ func IsDocker() bool {
 // to a process outside its own lifecycle. In Docker the Agent is PID 1, so
 // stopping it terminates the container and kills the callback runner as well.
 func SupportsAgentUninstallV2() bool {
+	if IsPortableAgent() {
+		return false
+	}
 	containerEnv := false
 	if _, err := os.Stat("/run/.containerenv"); err == nil {
 		containerEnv = true

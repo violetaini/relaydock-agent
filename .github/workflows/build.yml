@@ -58,7 +58,7 @@ jobs:
               exit 1
             fi
           fi
-          go test ./internal/handler -run 'AgentUpgrade|TestSetHot|TestApplyRoutingRulesHot' -count=1
+          go test ./internal/handler -run 'AgentUpgrade|TestSetHot|TestApplyRoutingRulesHot|TestPortableWSS' -count=1
 
       - name: Build
         env:
@@ -73,6 +73,44 @@ jobs:
         with:
           name: ${{ matrix.output }}
           path: build/${{ matrix.output }}
+          retention-days: 7
+
+  probe:
+    name: Build portable probe (${{ matrix.asset }})
+    runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: windows, goarch: amd64, asset: windows-amd64.exe, runner: windows-latest }
+          - { goos: windows, goarch: arm64, asset: windows-arm64.exe }
+          - { goos: linux, goarch: amd64, asset: linux-amd64 }
+          - { goos: linux, goarch: arm64, asset: linux-arm64 }
+          - { goos: linux, goarch: arm, goarm: '7', asset: linux-armv7 }
+          - { goos: linux, goarch: mips, gomips: softfloat, asset: linux-mips }
+          - { goos: linux, goarch: mipsle, gomips: softfloat, asset: linux-mipsle }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          cache: true
+      - name: Build portable Agent
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          GOMIPS: ${{ matrix.gomips }}
+        run: go build -trimpath -ldflags="-s -w" -o build/relaydock-portable-${{ matrix.asset }} ./cmd/relaydock-agent
+      - name: Test Windows probe, Xray and WSS
+        if: matrix.runner == 'windows-latest'
+        run: go test ./internal/agent ./internal/handler -run 'TestWindowsProbeMetrics|TestHandleCheckPortDetectsConfigInboundAndOSListeners|TestPortableWSS|WireGuard' -count=1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: relaydock-portable-${{ matrix.asset }}
+          path: build/relaydock-portable-${{ matrix.asset }}
+          if-no-files-found: error
           retention-days: 7
 
   docker:
@@ -122,7 +160,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: build
+    needs: [build, probe]
     runs-on: ubuntu-latest
     if: ${{ (inputs.publish || github.event_name == 'push') && startsWith(github.ref, 'refs/tags/v') }}
     permissions:
@@ -151,6 +189,7 @@ jobs:
           sha256sum relaydock-agent-linux-arm64 >> checksums.txt
           sha256sum relaydock-agent-darwin-amd64 >> checksums.txt
           sha256sum relaydock-agent-darwin-arm64 >> checksums.txt
+          sha256sum relaydock-portable-* >> checksums.txt
 
       - name: Setup Go (for signing)
         uses: actions/setup-go@v7
@@ -168,7 +207,8 @@ jobs:
             ../../release/relaydock-agent-linux-amd64 \
             ../../release/relaydock-agent-linux-arm64 \
             ../../release/relaydock-agent-darwin-amd64 \
-            ../../release/relaydock-agent-darwin-arm64
+            ../../release/relaydock-agent-darwin-arm64 \
+            ../../release/relaydock-portable-*
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -187,6 +227,7 @@ jobs:
             release/relaydock-agent-linux-arm64.sig
             release/relaydock-agent-darwin-amd64.sig
             release/relaydock-agent-darwin-arm64.sig
+            release/relaydock-portable-*
             release/checksums.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -3,11 +3,13 @@ package xrayctl
 import (
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"syscall"
 	"time"
 
 	"github.com/violetaini/relaydock-agent/internal/discovery"
+	"github.com/violetaini/relaydock-agent/internal/util"
 )
 
 // RestartXray restarts xray using the specified method.
@@ -67,7 +69,10 @@ func restartViaSignal() error {
 
 	// send SIGTERM and wait
 	for _, pid := range pids {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+		if process, err := os.FindProcess(pid); err == nil {
+			_ = process.Signal(syscall.SIGTERM)
+			_ = process.Release()
+		}
 	}
 	time.Sleep(500 * time.Millisecond)
 
@@ -85,7 +90,7 @@ func restartViaSignal() error {
 	}
 
 	cmd := exec.Command(xrayBin, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.SysProcAttr = util.DetachedProcessAttributes()
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("relaunch xray: %w", err)
 	}

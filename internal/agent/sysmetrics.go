@@ -4,8 +4,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-
-	"golang.org/x/sys/unix"
 )
 
 // 伪装探针「真数据」的系统指标采集:CPU 使用率 / 内存 / 硬盘。
@@ -119,22 +117,6 @@ func readMem() (used, total int64, ok bool) {
 	return used, memTotal, true
 }
 
-// readDisk 用 Statfs 读根分区 (used, total) 字节。
-func readDisk() (used, total int64, ok bool) {
-	var st unix.Statfs_t
-	if err := unix.Statfs("/", &st); err != nil {
-		return 0, 0, false
-	}
-	bs := int64(st.Bsize)
-	total = int64(st.Blocks) * bs
-	avail := int64(st.Bavail) * bs
-	used = total - avail
-	if total <= 0 {
-		return 0, 0, false
-	}
-	return used, total, true
-}
-
 // readLoadAvg 读 /proc/loadavg 原串(1min 5min 15min ...)。
 func readLoadAvg() string {
 	data, err := os.ReadFile("/proc/loadavg")
@@ -149,18 +131,18 @@ func readLoadAvg() string {
 func (c *sysMetricsCollector) sample(cpu, mem, disk bool) ProbeSysMetrics {
 	var m ProbeSysMetrics
 	if cpu {
-		if cur, ok := readCPUTimes(); ok {
+		if cur, ok := readHostCPUTimes(); ok {
 			if c.hasLastCPU {
 				m.CPUPct = cpuPct(c.lastCPU, cur)
 			}
 			c.lastCPU = cur
 			c.hasLastCPU = true
-			m.LoadAvg = readLoadAvg()
+			m.LoadAvg = readHostLoadAvg()
 			m.HasCPU = true
 		}
 	}
 	if mem {
-		if used, total, ok := readMem(); ok {
+		if used, total, ok := readHostMemory(); ok {
 			m.MemUsed, m.MemTotal, m.HasMem = used, total, true
 		}
 	}

@@ -682,10 +682,10 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 		warpInstalled = c.warpStatusFn()
 	}
 	capabilities := advertisedCapabilities(rpcAvailable, c.config.XrayMode != config.XrayModeProbe && util.SupportsAgentUninstallV2(), strings.EqualFold(c.config.XrayMode, "embedded"))
-	capabilities["webssh_v1"] = true
+	capabilities["webssh_v1"] = !util.IsPortableAgent()
 	probeSwitchReady, probeSwitchReason := c.probeSwitchDiagnostic()
 	capabilities["probe_switch_v1"] = probeSwitchReady
-	capabilities[constants.CapabilityWebSSHFilesV1] = rpcAvailable
+	capabilities[constants.CapabilityWebSSHFilesV1] = rpcAvailable && !util.IsPortableAgent()
 	authPayload, _ := json.Marshal(map[string]any{
 		"token":               c.currentToken(),
 		"public_ipv4":         publicIPv4,
@@ -739,7 +739,7 @@ func advertisedCapabilities(rpcAvailable, agentUninstallV2Supported, wireGuardPe
 		"rpc":                                      rpcAvailable,
 		"stream":                                   rpcAvailable,
 		constants.CapabilityAgentUninstallV2:       agentUninstallV2Supported,
-		constants.CapabilityXrayVersionSelectV1:    true,
+		constants.CapabilityXrayVersionSelectV1:    !util.IsPortableAgent(),
 		constants.CapabilityXrayAuthorizationV2:    true,
 		constants.CapabilityWireGuardPeerUsersV1:   wireGuardPeerUsersSupported,
 		constants.CapabilityLimiterDeniedV1:        true,
@@ -1935,7 +1935,7 @@ func (c *Client) evaluateSpeedLimits() {
 }
 
 // 从 /proc/net/dev 读取网卡统计。
-func (c *Client) getSystemNetworkStats() (rxBytes, txBytes int64) {
+func readProcNetworkStats() (rxBytes, txBytes int64) {
 	data, err := os.ReadFile("/proc/net/dev")
 	if err != nil {
 		log.Printf("[Agent] Failed to read /proc/net/dev: %v", err)
@@ -2198,6 +2198,10 @@ func (c *Client) handleMessage(ctx context.Context, conn *websocket.Conn, messag
 
 // 处理主控端下发的证书部署。
 func (c *Client) handleCertDeploy(payload WSCertDeployPayload) {
+	if util.IsPortableAgent() && (payload.Reload == "nginx" || payload.Reload == "both") {
+		log.Printf("[Agent] Skipping Nginx certificate deployment in portable mode")
+		return
+	}
 	log.Printf("[Agent] Received cert_deploy for domain: %s, target: %s", payload.Domain, payload.Reload)
 
 	if err := deployCert(payload.CertPEM, payload.KeyPEM, payload.CertPath, payload.KeyPath, payload.Reload, c.xrayRestartHook); err != nil {
@@ -2657,7 +2661,7 @@ func (c *Client) sendScanResult(conn *websocket.Conn) {
 }
 
 func (c *Client) handleConfigUpdate(updates map[string]string) {
-	if nginxMode, ok := updates["nginx_mode"]; c.config.XrayMode != config.XrayModeProbe && ok && nginxMode != c.config.NginxMode {
+	if nginxMode, ok := updates["nginx_mode"]; !util.IsPortableAgent() && c.config.XrayMode != config.XrayModeProbe && ok && nginxMode != c.config.NginxMode {
 		switch nginxMode {
 		case constants.NginxModeManaged, constants.NginxModeReuseExisting:
 			if err := c.persistConfigField("nginx_mode", nginxMode); err != nil {

@@ -284,15 +284,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("xray_mode must be %q or %q", "embedded", XrayModeProbe)
 	}
 	if c.XrayMode == XrayModeProbe {
-		masterURL, err := url.Parse(c.MasterURL)
-		if err != nil || masterURL.Scheme != "https" || masterURL.Hostname() == "" || masterURL.User != nil {
-			return fmt.Errorf("probe mode requires an HTTPS master_url")
-		}
-		if c.ConnectionMode != "websocket" || c.Token == "" {
-			return fmt.Errorf("probe mode requires WebSocket and an enrollment token")
-		}
-		if _, err := securechan.ParsePublicKey(c.MasterPublicKey); err != nil {
-			return fmt.Errorf("probe mode requires a valid master_public_key: %w", err)
+		if err := c.ValidateEncryptedWebSocket(); err != nil {
+			return fmt.Errorf("probe mode: %w", err)
 		}
 	}
 	if c.NginxMode != constants.NginxModeManaged && c.NginxMode != constants.NginxModeReuseExisting {
@@ -300,6 +293,20 @@ func (c *Config) Validate() error {
 	}
 	if c.ConnectionMode != constants.ConnectionModePull && c.Token == "" {
 		// 兼容空 token，实际仅拉取模式可正常工作
+	}
+	return nil
+}
+
+func (c *Config) ValidateEncryptedWebSocket() error {
+	masterURL, err := url.Parse(c.MasterURL)
+	if err != nil || masterURL.Scheme != "https" || masterURL.Hostname() == "" || masterURL.User != nil {
+		return fmt.Errorf("an HTTPS master_url is required")
+	}
+	if c.ConnectionMode != "websocket" || c.Token == "" {
+		return fmt.Errorf("WebSocket and an enrollment token are required")
+	}
+	if _, err := securechan.ParsePublicKey(c.MasterPublicKey); err != nil {
+		return fmt.Errorf("a valid master_public_key is required: %w", err)
 	}
 	return nil
 }

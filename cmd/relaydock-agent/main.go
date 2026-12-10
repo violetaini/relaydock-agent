@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -226,6 +227,8 @@ func main() {
 	configPath := flag.String("config", "", "Path to config file")
 	configPathShort := flag.String("c", "", "Path to config file (shorthand)")
 	firewallRulesPath := flag.String("arcway-firewall-rules", "", "Print public Xray inbound firewall rules and exit")
+	portable := flag.Bool("portable", runtime.GOOS == "windows", "Use outbound encrypted WebSocket management and keep Xray state beside the configuration")
+	readyFile := flag.String("ready-file", "", "Write an empty file after the first authenticated connection in portable mode")
 	flag.Parse()
 	if *firewallRulesPath != "" {
 		rules, err := agentfirewall.RulesFromFile(*firewallRulesPath)
@@ -261,7 +264,9 @@ func main() {
 			log.Fatalf("Failed to load config: %v", err)
 		}
 		// 合并环境变量（环境变量优先，只覆盖实际设置的字段）
-		cfg.MergeEnv()
+		if !*portable {
+			cfg.MergeEnv()
+		}
 	} else {
 		cfg = config.FromEnv()
 	}
@@ -269,9 +274,15 @@ func main() {
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("Invalid config: %v", err)
 	}
+	if runtime.GOOS == "windows" && !*portable {
+		log.Fatal("The Windows Agent requires portable mode")
+	}
+	if *portable {
+		configurePortableAgent(cfg, cfgFile)
+	}
 
 	if cfg.XrayMode == config.XrayModeProbe {
-		runProbe(cfg, cfgFile)
+		runProbe(cfg, cfgFile, *readyFile)
 		return
 	}
 
@@ -281,7 +292,7 @@ func main() {
 	// 内嵌模式:让 xray 把 access log 落独立文件(而非直写 stdout 进 relaydock-agent unit),
 	// 面板「查看 xray 日志」才读得到连接日志。轮转由下方 xrayAccessLogRotateLoop 负责。
 	xrayAccessLog := config.XrayAccessLogPathFor(cfg.LogPath)
-	if cfg.XrayMode == "embedded" {
+	if cfg.XrayMode == "embedded" && !*portable {
 		embedded.AccessLogPath = xrayAccessLog
 		go xrayAccessLogRotateLoop(xrayAccessLog)
 	}
@@ -381,7 +392,7 @@ func main() {
 		// 停止外部 Xray 避免端口冲突
 		// Docker 镜像里没有外部 xray binary 也没有 systemd,跳过 systemctl 调用避免无谓的失败 noise;
 		// embedded 模式直接接管,不会有端口冲突。
-		if !util.IsDocker() {
+		if !*portable && !util.IsDocker() {
 			log.Printf("[Main] Stopping external xray service before embedded start...")
 			_ = exec.Command("systemctl", "stop", "xray").Run()
 			_ = exec.Command("systemctl", "disable", "xray").Run()
@@ -416,6 +427,9 @@ func main() {
 		} else {
 			manageHandler.SetEmbeddedXray(embeddedXray)
 		}
+	}
+	if *portable && embeddedXray == nil {
+		log.Fatal("Portable Agent could not start the embedded Xray core")
 	}
 
 	// Embedded Xray owns its standard config path, so normalize missing tags
@@ -473,7 +487,17 @@ func main() {
 
 	// 注册 HTTP 路由
 	mux := http.NewServeMux()
-	handler.RegisterChildRoutes(mux, apiHandler, manageHandler, warpHandler, lineSpeedHandler)
+	if *portable {
+		handler.RegisterChildRoutes(mux, apiHandler, manageHandler, nil, nil)
+		site := handler.NewPortableWSS(stateDir)
+		if err := site.Restore(); err != nil {
+			log.Printf("[WSS] Restore HTTPS site: %v", err)
+		}
+		defer site.Close()
+		mux.HandleFunc(handler.PathPortableWSS, manageHandler.PortableWSSHandler(site))
+	} else {
+		handler.RegisterChildRoutes(mux, apiHandler, manageHandler, warpHandler, lineSpeedHandler)
+	}
 
 	// 注入 mux 给 client,让 WS RPC 路径(master 反向调用)能复用同一份 /api/child/* handler
 	// 实例。共享 mux 意味着 handler 任何后续 bug fix 都同时覆盖 HTTP 和 WS RPC 路径。
@@ -505,6 +529,14 @@ func main() {
 		warpHandler.SetToken(newToken)
 		apiHandler.SetToken(newToken)
 	})
+
+	if *portable {
+		runPortableClient(agentClient, *readyFile)
+		if err := embeddedXray.Stop(); err != nil {
+			log.Printf("Stop portable Xray core: %v", err)
+		}
+		return
+	}
 
 	// 创建 HTTP 服务（不设置 WriteTimeout，避免影响 SSE 长连接）
 	server := &http.Server{
@@ -978,7 +1010,13 @@ func killOtherRelayDockAgentProcesses() int {
 		if !strings.HasSuffix(exe, "/relaydock-agent") && !strings.Contains(exe, "relaydock-agent ") {
 			continue
 		}
-		if err := syscall.Kill(pid, syscall.SIGKILL); err == nil {
+		process, err := os.FindProcess(pid)
+		if err != nil {
+			continue
+		}
+		killErr := process.Kill()
+		_ = process.Release()
+		if killErr == nil {
 			log.Printf("[Main] SIGKILL orphan relaydock-agent pid=%d exe=%s", pid, exe)
 			killed++
 		}

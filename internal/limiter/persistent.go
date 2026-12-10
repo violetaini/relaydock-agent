@@ -223,15 +223,7 @@ func writePersistentFileAtomic(path, tempPattern string, data []byte) error {
 		return err
 	}
 	closed = true
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	directory, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer directory.Close()
-	return directory.Sync()
+	return commitPersistentFile(tmpPath, path)
 }
 
 func writePersistentSnapshots(path string, snapshots []PersistentInboundSnapshot) error {
@@ -332,30 +324,7 @@ func restorePersistentSnapshotsLocked(snapshots []PersistentInboundSnapshot, exi
 	if existed {
 		return writePersistentSnapshots(persistentSnapshots.path, append([]PersistentInboundSnapshot(nil), snapshots...))
 	}
-	if err := os.Remove(persistentSnapshots.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	directory, err := os.Open(filepath.Dir(persistentSnapshots.path))
-	if err != nil {
-		return err
-	}
-	defer directory.Close()
-	return directory.Sync()
-}
-
-func removePersistentFileDurable(path string) error {
-	if err := os.Remove(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	directory, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer directory.Close()
-	return directory.Sync()
+	return removePersistentFileDurable(persistentSnapshots.path)
 }
 
 func persistentSnapshotsHaveWireGuardPeers(snapshots []PersistentInboundSnapshot) bool {

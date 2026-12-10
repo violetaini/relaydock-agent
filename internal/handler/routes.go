@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/violetaini/relaydock-agent/internal/constants"
+	"github.com/violetaini/relaydock-agent/internal/util"
 )
 
 // 注册子端 API 路由
@@ -16,16 +17,10 @@ func RegisterChildRoutes(mux *http.ServeMux, apiHandler *APIHandler, manageHandl
 	// 管理接口
 	mux.HandleFunc(constants.PathChildServiceStats, manageHandler.HandleServicesStatus)
 	mux.HandleFunc(constants.PathChildServiceCtl, manageHandler.HandleServiceControl)
-	mux.HandleFunc(constants.PathChildXrayInstall, manageHandler.HandleXrayInstall)
-	mux.HandleFunc(constants.PathChildXrayRemove, manageHandler.HandleXrayRemove)
 	mux.HandleFunc(constants.PathChildXrayConfig, manageHandler.HandleXrayConfig)
 	mux.HandleFunc(constants.PathChildXraySysCfg, manageHandler.HandleXraySystemConfig)
 	mux.HandleFunc(constants.PathChildXrayCfgFiles, manageHandler.HandleXrayConfigFiles)
 	mux.HandleFunc(constants.PathChildXrayTestCfg, manageHandler.HandleXrayTestConfig)
-	mux.HandleFunc(constants.PathChildNginxInstall, manageHandler.HandleNginxInstall)
-	mux.HandleFunc(constants.PathChildNginxRemove, manageHandler.HandleNginxRemove)
-	mux.HandleFunc(constants.PathChildNginxConfig, manageHandler.HandleNginxConfig)
-	mux.HandleFunc(constants.PathChildNginxCfgFile, manageHandler.HandleNginxConfigFiles)
 	mux.HandleFunc(constants.PathChildSystemInfo, manageHandler.HandleSystemInfo)
 	mux.HandleFunc(constants.PathChildSystemNICs, manageHandler.HandleSystemNICs)
 	mux.HandleFunc(constants.PathChildLogs, manageHandler.HandleGetLogs)
@@ -36,13 +31,23 @@ func RegisterChildRoutes(mux *http.ServeMux, apiHandler *APIHandler, manageHandl
 	mux.HandleFunc(constants.PathChildPortsCheck, manageHandler.HandleCheckPort)
 	mux.HandleFunc(constants.PathChildBatchApply, manageHandler.HandleBatchApply)
 	mux.HandleFunc(constants.PathChildScan, manageHandler.HandleScan)
+	mux.HandleFunc(constants.PathChildDomainProbe, manageHandler.HandleDomainLatencyProbe)
+	mux.HandleFunc(constants.PathChildLimiter, manageHandler.HandleLimiter)
+	if util.IsPortableAgent() {
+		return
+	}
+
+	mux.HandleFunc(constants.PathChildXrayInstall, manageHandler.HandleXrayInstall)
+	mux.HandleFunc(constants.PathChildXrayRemove, manageHandler.HandleXrayRemove)
+	mux.HandleFunc(constants.PathChildNginxInstall, manageHandler.HandleNginxInstall)
+	mux.HandleFunc(constants.PathChildNginxRemove, manageHandler.HandleNginxRemove)
+	mux.HandleFunc(constants.PathChildNginxConfig, manageHandler.HandleNginxConfig)
+	mux.HandleFunc(constants.PathChildNginxCfgFile, manageHandler.HandleNginxConfigFiles)
 	mux.HandleFunc(constants.PathChildCertDeploy, manageHandler.HandleCertDeploy)
 	mux.HandleFunc(constants.PathChildNginxSetup, manageHandler.HandleNginxSetupSSL)
 	mux.HandleFunc(constants.PathChildNginxServersList, manageHandler.HandleNginxServersList)
-	mux.HandleFunc(constants.PathChildDomainProbe, manageHandler.HandleDomainLatencyProbe)
 	mux.HandleFunc(constants.PathChildNginxClearStream, manageHandler.HandleClearStreamPort)
 	mux.HandleFunc(constants.PathChildValidateSite, manageHandler.HandleValidateSite)
-	mux.HandleFunc(constants.PathChildLimiter, manageHandler.HandleLimiter)
 	mux.HandleFunc(constants.PathChildSwitchNginxMode, manageHandler.HandleSwitchNginxMode)
 	mux.HandleFunc(constants.PathChildSwitchListenPort, manageHandler.HandleSwitchListenPort)
 	mux.HandleFunc(constants.PathChildUpdateMasterURL, manageHandler.HandleUpdateMasterURL)

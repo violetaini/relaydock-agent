@@ -13,12 +13,16 @@ import (
 	"github.com/violetaini/relaydock-agent/internal/config"
 )
 
-func runProbe(cfg *config.Config, configPath string) {
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
+func runProbe(cfg *config.Config, configPath, readyFile string) {
 	client := agent.NewClient(cfg)
 	client.SetConfigPath(configPath)
+	log.Print("Starting RelayDock monitoring probe")
+	if readyFile != "" {
+		runPortableClient(client, readyFile)
+		return
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
 
 	var ready sync.Once
 	client.SetListenGateHooks(func() {
@@ -37,7 +41,6 @@ func runProbe(cfg *config.Config, configPath string) {
 		})
 	}, nil)
 
-	log.Print("Starting RelayDock monitoring probe")
 	client.Start(ctx)
 	<-ctx.Done()
 	client.Stop()
