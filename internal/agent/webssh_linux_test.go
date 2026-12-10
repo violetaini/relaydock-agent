@@ -34,6 +34,9 @@ func TestWebSSHLocalPolicy(t *testing.T) {
 	if !readWebSSHPolicy(path) {
 		t.Fatal("missing local policy must default to enabled")
 	}
+	if readWebSSHPolicyWithDefault(path, false) {
+		t.Fatal("OpenWrt WebSSH must require local opt-in")
+	}
 	if err := os.WriteFile(path, []byte("webssh_enabled: false\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -45,6 +48,9 @@ func TestWebSSHLocalPolicy(t *testing.T) {
 	}
 	if !readWebSSHPolicy(path) {
 		t.Fatal("trusted policy did not enable WebSSH")
+	}
+	if !readWebSSHPolicyWithDefault(path, false) {
+		t.Fatal("trusted policy did not enable OpenWrt WebSSH")
 	}
 	if err := os.Chmod(path, 0666); err != nil {
 		t.Fatal(err)
@@ -66,6 +72,25 @@ func TestWebSSHSystemdTerminalLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertWebSSHTerminalLifecycle(t, ctx, terminal)
+}
+
+func TestOpenWrtWebSSHTerminalLifecycle(t *testing.T) {
+	group := os.Getenv("RELAYDOCK_WEBSSH_OPENWRT_TEST_CGROUP")
+	if group == "" {
+		t.Skip("requires an OpenWrt cgroup with writable child groups")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	terminal, err := startOpenWrtWebSSHWorker(ctx, group, fmt.Sprintf("%024x", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertWebSSHTerminalLifecycle(t, ctx, terminal)
+}
+
+func assertWebSSHTerminalLifecycle(t *testing.T, ctx context.Context, terminal webSSHTerminal) {
+	t.Helper()
 	defer terminal.Close()
 	if err := terminal.Resize(104, 32); err != nil {
 		t.Fatal(err)

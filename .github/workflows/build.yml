@@ -105,7 +105,7 @@ jobs:
         run: go build -trimpath -ldflags="-s -w" -o build/relaydock-portable-${{ matrix.asset }} ./cmd/relaydock-agent
       - name: Test Windows probe, Xray and WSS
         if: matrix.runner == 'windows-latest'
-        run: go test ./internal/agent ./internal/handler -run 'TestWindowsProbeMetrics|TestHandleCheckPortDetectsConfigInboundAndOSListeners|TestPortableWSS|WireGuard' -count=1
+        run: go test ./internal/agent ./internal/handler -run 'TestWindowsProbeMetrics|TestWindowsWebSSH|TestHandleCheckPortDetectsConfigInboundAndOSListeners|TestPortableWSS|WireGuard' -count=1
       - uses: actions/upload-artifact@v7
         with:
           name: relaydock-portable-${{ matrix.asset }}

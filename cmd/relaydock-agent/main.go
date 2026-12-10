@@ -453,7 +453,7 @@ func main() {
 	// 创建 agent 客户端
 	agentClient := agent.NewClient(cfg)
 	agentClient.SetConfigPath(cfgFile)
-	manageHandler.SetWebSSHPolicyCheck(agent.WebSSHLocalPolicyEnabled)
+	manageHandler.SetWebSSHPolicyCheck(func() bool { return agent.WebSSHLocalPolicyEnabled(cfgFile) })
 	if embeddedXray != nil {
 		agentClient.SetEmbeddedXray(embeddedXray)
 	}

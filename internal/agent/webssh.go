@@ -8,9 +8,12 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"runtime"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/violetaini/relaydock-agent/internal/util"
+	"gopkg.in/yaml.v3"
 )
 
 const webSSHMaxFrame = 8192
@@ -39,9 +42,18 @@ func webSSHURL(master string) (string, bool) {
 	return (&url.URL{Scheme: "wss", Host: u.Host, Path: "/api/plugins/webssh/agent"}).String(), true
 }
 
-// WebSSHLocalPolicyEnabled reports whether local /etc/relaydock-agent/webssh.yaml policy permits WebSSH.
-func WebSSHLocalPolicyEnabled() bool {
-	return webSSHOperatorEnabled()
+// WebSSHLocalPolicyEnabled reports whether the local policy permits WebSSH.
+func WebSSHLocalPolicyEnabled(configPath string) bool {
+	return webSSHOperatorEnabled(configPath)
+}
+
+func decodeWebSSHPolicy(r io.Reader) bool {
+	var policy struct {
+		Enabled *bool `yaml:"webssh_enabled"`
+	}
+	d := yaml.NewDecoder(r)
+	d.KnownFields(true)
+	return d.Decode(&policy) == nil && d.Decode(new(any)) == io.EOF && policy.Enabled != nil && *policy.Enabled
 }
 
 func (c *Client) webSSHAvailable() bool {
@@ -63,7 +75,13 @@ func (c *Client) webSSHDiagnostic() (string, string) {
 	if ok, reason := webSSHWorkerDiagnostic(c.configPath); !ok {
 		return "unsupported", reason
 	}
-	if !webSSHOperatorEnabled() {
+	if !webSSHOperatorEnabled(c.configPath) {
+		if runtime.GOOS == "windows" {
+			return "disabled", "windows_local_policy_required"
+		}
+		if util.IsPortableAgent() {
+			return "disabled", "openwrt_local_policy_required"
+		}
 		return "disabled", "local_policy_disabled"
 	}
 	return "ready", ""
@@ -169,7 +187,7 @@ func (c *Client) runWebSSH(control context.Context, invitation webSSHInvitation)
 		case <-end:
 			return
 		case <-policy.C:
-			if !webSSHOperatorEnabled() {
+			if !webSSHOperatorEnabled(c.configPath) {
 				return
 			}
 		}

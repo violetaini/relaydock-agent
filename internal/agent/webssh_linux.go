@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/creack/pty"
-	"gopkg.in/yaml.v3"
+	"github.com/violetaini/relaydock-agent/internal/util"
 )
 
 const webSSHPolicyPath = "/etc/relaydock-agent/webssh.yaml"
@@ -40,12 +40,21 @@ func resolveTrustedExecutable(candidates ...string) string {
 	return ""
 }
 
-func webSSHOperatorEnabled() bool { return readWebSSHPolicy(webSSHPolicyPath) }
+func webSSHOperatorEnabled(string) bool {
+	if util.IsPortableAgent() {
+		return readWebSSHPolicyWithDefault(openWrtWebSSHPolicyPath, false)
+	}
+	return readWebSSHPolicy(webSSHPolicyPath)
+}
 
 func readWebSSHPolicy(path string) bool {
+	return readWebSSHPolicyWithDefault(path, true)
+}
+
+func readWebSSHPolicyWithDefault(path string, enabledByDefault bool) bool {
 	dir, err := os.Lstat(filepath.Dir(path))
 	if errors.Is(err, os.ErrNotExist) {
-		return true
+		return enabledByDefault
 	}
 	if err != nil || !dir.IsDir() || !webSSHOwnedByRoot(dir) || dir.Mode().Perm()&0o022 != 0 {
 		return false
@@ -53,7 +62,7 @@ func readWebSSHPolicy(path string) bool {
 	const limit = 4096
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return true
+		return enabledByDefault
 	}
 	if err != nil || !info.Mode().IsRegular() || !webSSHOwnedByRoot(info) || info.Mode().Perm() != 0o600 || info.Size() > limit {
 		return false
@@ -69,15 +78,6 @@ func readWebSSHPolicy(path string) bool {
 		return false
 	}
 	return decodeWebSSHPolicy(io.LimitReader(f, limit+1))
-}
-
-func decodeWebSSHPolicy(r io.Reader) bool {
-	var policy struct {
-		Enabled *bool `yaml:"webssh_enabled"`
-	}
-	d := yaml.NewDecoder(r)
-	d.KnownFields(true)
-	return d.Decode(&policy) == nil && d.Decode(new(any)) == io.EOF && policy.Enabled != nil && *policy.Enabled
 }
 
 func webSSHOwnedByRoot(info os.FileInfo) bool {
@@ -190,6 +190,10 @@ func resolveWebSSHWorkerTools(configPath string) (webSSHSystemTools, string) {
 }
 
 func webSSHWorkerDiagnostic(configPath string) (bool, string) {
+	if util.IsPortableAgent() {
+		_, reason := resolveOpenWrtWebSSH(configPath)
+		return reason == "", reason
+	}
 	_, reason := resolveWebSSHWorkerTools(configPath)
 	return reason == "", reason
 }
@@ -213,8 +217,15 @@ func webSSHWorkerArgs(unit string, tools webSSHSystemTools) []string {
 }
 
 func startWebSSHWorker(ctx context.Context, id, configPath string) (webSSHTerminal, error) {
-	if _, err := hex.DecodeString(id); err != nil || len(id) != 24 || !webSSHOperatorEnabled() || ctx.Err() != nil {
+	if _, err := hex.DecodeString(id); err != nil || len(id) != 24 || !webSSHOperatorEnabled(configPath) || ctx.Err() != nil {
 		return nil, errors.New("terminal worker unavailable")
+	}
+	if util.IsPortableAgent() {
+		cgroup, reason := resolveOpenWrtWebSSH(configPath)
+		if reason != "" {
+			return nil, fmt.Errorf("terminal worker unavailable: %s", reason)
+		}
+		return startOpenWrtWebSSHWorker(ctx, cgroup, id)
 	}
 	tools, reason := resolveWebSSHWorkerTools(configPath)
 	if reason != "" {
@@ -233,7 +244,7 @@ func startWebSSHWorker(ctx context.Context, id, configPath string) (webSSHTermin
 	for ready.Err() == nil {
 		pid, err := exec.CommandContext(ready, tools.systemctl, "show", "--value", "--property=MainPID", "--", unit).Output()
 		mainPID, parseErr := strconv.Atoi(strings.TrimSpace(string(pid)))
-		if err == nil && parseErr == nil && mainPID > 1 && webSSHOperatorEnabled() {
+		if err == nil && parseErr == nil && mainPID > 1 && webSSHOperatorEnabled(configPath) {
 			return t, nil
 		}
 		select {

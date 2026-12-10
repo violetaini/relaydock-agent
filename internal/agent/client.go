@@ -682,7 +682,7 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 		warpInstalled = c.warpStatusFn()
 	}
 	capabilities := advertisedCapabilities(rpcAvailable, c.config.XrayMode != config.XrayModeProbe && util.SupportsAgentUninstallV2(), strings.EqualFold(c.config.XrayMode, "embedded"))
-	capabilities["webssh_v1"] = !util.IsPortableAgent()
+	capabilities["webssh_v1"] = true
 	probeSwitchReady, probeSwitchReason := c.probeSwitchDiagnostic()
 	capabilities["probe_switch_v1"] = probeSwitchReady
 	capabilities[constants.CapabilityWebSSHFilesV1] = rpcAvailable && !util.IsPortableAgent()
