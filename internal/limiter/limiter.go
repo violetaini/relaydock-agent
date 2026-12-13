@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -155,7 +156,18 @@ func (l *Limiter) HasWireGuardPeerMappings(tag string) bool {
 func (l *Limiter) AcquireConn(tag, email string) (ok bool, group string) {
 	u, found := l.lookupUserInfo(tag, email)
 	if !found {
-		return true, "" // 无该用户限流记录(如未下发)→ 放行不计数
+		// Still track concurrent connections for authorized non-empty Xray emails even before
+		// limiter_config arrives or when no per-user limit policy is pushed.
+		if email == "" {
+			return true, ""
+		}
+		if strings.Contains(email, "|") {
+			group = "email|" + email
+		} else {
+			group = email
+		}
+		connCounter(group).Add(1)
+		return true, group
 	}
 	if u.Denied {
 		incrementKickCounter(email)

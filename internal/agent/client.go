@@ -998,49 +998,7 @@ func (c *Client) sendTrafficData(conn *websocket.Conn) error {
 		"boot_time_unix": c.startTime.Unix(),
 	}
 
-	if c.embeddedXray != nil {
-		onlineUsers := c.collectOnlineUsers()
-		if len(onlineUsers) > 0 {
-			payloadMap["online_users"] = onlineUsers
-		}
-
-		// 每 group 当前并发连接数(group="<user>|<物理节点ID>"),供主控聚合、用户视图展示。
-		if l := c.embeddedXray.GetLimiter(); l != nil {
-			if cc := l.ConnCountSnapshot(); len(cc) > 0 {
-				payloadMap["conn_counts"] = cc
-			}
-		}
-
-		if monitor := c.embeddedXray.GetSpeedMonitor(); monitor != nil {
-			userDeltas := make(map[string]int64, len(stats.User))
-			hadBaseline := c.lastTrafficUserSnap != nil && !c.lastTrafficTime.IsZero()
-			nextSnap := make(map[string]int64, len(stats.User))
-			for email, td := range stats.User {
-				total := td.Uplink + td.Downlink
-				nextSnap[email] = total
-				if hadBaseline {
-					prev := c.lastTrafficUserSnap[email]
-					delta := total - prev
-					if total < prev {
-						delta = total
-					}
-					if delta > 0 {
-						userDeltas[email] = delta
-					}
-				}
-			}
-			c.lastTrafficUserSnap = nextSnap
-
-			elapsed := now.Sub(c.lastTrafficTime)
-			if hadBaseline && elapsed > 0 && c.lastLimitEvalTime.IsZero() {
-				monitor.Evaluate(userDeltas, elapsed)
-			}
-			if speeds := monitor.GetUserSpeeds(); len(speeds) > 0 {
-				payloadMap["user_speeds"] = speeds
-			}
-		}
-	}
-	c.lastTrafficTime = now
+	c.attachEmbeddedTrafficPayload(payloadMap, stats, now)
 
 	// 伪装探针真数据:按开关采系统指标 + 带上最近一轮 ping 结果。全 omitempty 语义——
 	// 未开启任何项时不加字段,主控/旧主控都能安全忽略。
@@ -1492,6 +1450,52 @@ func (c *Client) runHTTPReporterLoop(ctx context.Context) {
 	}
 }
 
+func (c *Client) attachEmbeddedTrafficPayload(payloadMap map[string]interface{}, stats *collector.XrayStats, now time.Time) {
+	if c.embeddedXray != nil {
+		onlineUsers := c.collectOnlineUsers()
+		if len(onlineUsers) > 0 {
+			payloadMap["online_users"] = onlineUsers
+		}
+
+		// 每 group 当前并发连接数(group="<user>|<物理节点ID>"),供主控聚合、用户视图展示。
+		if l := c.embeddedXray.GetLimiter(); l != nil {
+			if cc := l.ConnCountSnapshot(); len(cc) > 0 {
+				payloadMap["conn_counts"] = cc
+			}
+		}
+
+		if monitor := c.embeddedXray.GetSpeedMonitor(); monitor != nil && stats != nil {
+			userDeltas := make(map[string]int64, len(stats.User))
+			hadBaseline := c.lastTrafficUserSnap != nil && !c.lastTrafficTime.IsZero()
+			nextSnap := make(map[string]int64, len(stats.User))
+			for email, td := range stats.User {
+				total := td.Uplink + td.Downlink
+				nextSnap[email] = total
+				if hadBaseline {
+					prev := c.lastTrafficUserSnap[email]
+					delta := total - prev
+					if total < prev {
+						delta = total
+					}
+					if delta > 0 {
+						userDeltas[email] = delta
+					}
+				}
+			}
+			c.lastTrafficUserSnap = nextSnap
+
+			elapsed := now.Sub(c.lastTrafficTime)
+			if hadBaseline && elapsed > 0 && c.lastLimitEvalTime.IsZero() {
+				monitor.Evaluate(userDeltas, elapsed)
+			}
+			if speeds := monitor.GetUserSpeeds(); len(speeds) > 0 {
+				payloadMap["user_speeds"] = speeds
+			}
+		}
+	}
+	c.lastTrafficTime = now
+}
+
 // 通过 HTTP POST 发送流量数据。
 func (c *Client) sendTrafficHTTP(ctx context.Context) error {
 	stats, err := c.collectLocalMetrics()
@@ -1523,6 +1527,8 @@ func (c *Client) sendTrafficHTTP(ctx context.Context) error {
 			"boot_time_unix": c.startTime.Unix(),
 		},
 	}
+
+	c.attachEmbeddedTrafficPayload(payloadMap, stats, now)
 
 	// 伪装探针真数据:与 sendTrafficData(WS 路径)完全一致。
 	// 这段之前只写在 WS 路径里,HTTP/pull 模式的服务器在伪装页上就只剩流量和网速,

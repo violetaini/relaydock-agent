@@ -322,3 +322,36 @@ func TestActiveBucketRefSurvivesOnlineIPSweep(t *testing.T) {
 		t.Fatal("released idle bucket should be cleaned up once online IPs sweep")
 	}
 }
+
+func TestAcquireConnFallbackTracksUnpushedNonEmptyEmail(t *testing.T) {
+	l := New()
+
+	// Empty email never counts.
+	if ok, group := l.AcquireConn("vless-in", ""); !ok || group != "" {
+		t.Fatalf("empty email AcquireConn=(%v, %q), want (true, \"\")", ok, group)
+	}
+
+	// Unpushed non-empty email still counts under fallback key and releases cleanly.
+	ok, group := l.AcquireConn("vless-in", "admin")
+	if !ok || group != "admin" {
+		t.Fatalf("unpushed admin AcquireConn=(%v, %q), want (true, \"admin\")", ok, group)
+	}
+	if snap := l.ConnCountSnapshot(); snap["admin"] != 1 {
+		t.Fatalf("ConnCountSnapshot=%+v want admin=1", snap)
+	}
+
+	// Email containing '|' is disambiguated with email| prefix so Master never splits it as "<user>|<nodeID>".
+	okPipe, groupPipe := l.AcquireConn("vless-in", "a|b")
+	if !okPipe || groupPipe != "email|a|b" {
+		t.Fatalf("pipe email AcquireConn=(%v, %q), want (true, \"email|a|b\")", okPipe, groupPipe)
+	}
+	if snap := l.ConnCountSnapshot(); snap["email|a|b"] != 1 {
+		t.Fatalf("ConnCountSnapshot=%+v want email|a|b=1", snap)
+	}
+
+	l.ReleaseConn(group)
+	l.ReleaseConn(groupPipe)
+	if snap := l.ConnCountSnapshot(); snap["admin"] != 0 || snap["email|a|b"] != 0 {
+		t.Fatalf("expected counts released to 0, got %+v", snap)
+	}
+}
