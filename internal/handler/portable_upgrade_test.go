@@ -12,7 +12,20 @@ import (
 	"testing"
 
 	"github.com/violetaini/relaydock-agent/internal/selfupdate"
+	"github.com/violetaini/relaydock-agent/internal/util"
 )
+
+func TestRegisterChildRoutesDoesNotPanic(t *testing.T) {
+	// Must never panic due to duplicate ServeMux pattern registration in standard mode.
+	mux := http.NewServeMux()
+	mh := NewManageHandler("test-token", "auto", "")
+	RegisterChildRoutes(mux, &APIHandler{}, mh, nil, nil)
+
+	// And in portable mode.
+	util.EnablePortableAgent()
+	muxPortable := http.NewServeMux()
+	RegisterChildRoutes(muxPortable, &APIHandler{}, mh, nil, nil)
+}
 
 func TestPortableAssetName(t *testing.T) {
 	cases := []struct {
