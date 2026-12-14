@@ -133,6 +133,7 @@ func normalizeOSFamily(id, version string) string {
 
 func parseProcCPUModel(raw string) string {
 	var fallback string
+	var armImpl, armPart string
 	scanner := bufio.NewScanner(strings.NewReader(raw))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -148,13 +149,40 @@ func parseProcCPUModel(raw string) string {
 		switch key {
 		case "model name", "cpu model":
 			return val
-		case "model", "hardware", "processor":
+		case "model", "hardware", "system type", "machine":
 			if fallback == "" {
 				fallback = val
 			}
+		case "cpu implementer":
+			if armImpl == "" {
+				armImpl = strings.ToLower(val)
+			}
+		case "cpu part":
+			if armPart == "" {
+				armPart = strings.ToLower(val)
+			}
 		}
 	}
-	return fallback
+	if fallback != "" {
+		return fallback
+	}
+	if armImpl == "0x41" {
+		switch armPart {
+		case "0xd0c":
+			return "ARM Neoverse-N1"
+		case "0xd40":
+			return "ARM Neoverse-V1"
+		case "0xd49":
+			return "ARM Neoverse-N2"
+		case "0xd07":
+			return "ARM Cortex-A57"
+		case "0xd03":
+			return "ARM Cortex-A53"
+		case "0xd08":
+			return "ARM Cortex-A72"
+		}
+	}
+	return ""
 }
 
 func formatWindowsProductName(productName, buildNumber string) string {

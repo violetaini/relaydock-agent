@@ -135,3 +135,18 @@ func TestPortableUpgradeDownloadVerifyAndFallback(t *testing.T) {
 		t.Fatalf("downloaded binary mismatch: %q", string(got))
 	}
 }
+
+func TestResolveAgentUpgradeReleaseFromAtomFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`<feed><entry><title>v0.4.37</title><id>tag:github.com,2008:Repository/1/v0.4.37</id></entry></feed>`))
+	}))
+	defer srv.Close()
+
+	tag, err := resolveAgentUpgradeReleaseFromAtom(t.Context(), srv.Client(), srv.URL, "0.4.35")
+	if err != nil || tag != "v0.4.37" {
+		t.Fatalf("got (%q, %v), want v0.4.37", tag, err)
+	}
+	if _, err := resolveAgentUpgradeReleaseFromAtom(t.Context(), srv.Client(), srv.URL, "0.4.37"); err == nil {
+		t.Fatal("expected refusal when release matches current version")
+	}
+}

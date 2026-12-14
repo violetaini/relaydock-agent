@@ -48,6 +48,10 @@ func TestParseProcCPUModelAndUptime(t *testing.T) {
 	if got := parseProcCPUModel(cpuInfo); got != "Intel(R) Xeon(R) Platinum 8255C CPU @ 2.50GHz" {
 		t.Fatalf("got CPU model %q", got)
 	}
+	armInfo := "processor\t: 0\nBogoMIPS\t: 50.00\nCPU implementer\t: 0x41\nCPU part\t: 0xd0c\n"
+	if got := parseProcCPUModel(armInfo); got != "ARM Neoverse-N1" {
+		t.Fatalf("got ARM CPU model %q, want ARM Neoverse-N1", got)
+	}
 	if got := parseProcUptime("2879412.45 11223344.10\n"); got != 2879412 {
 		t.Fatalf("got uptime %d, want 2879412", got)
 	}

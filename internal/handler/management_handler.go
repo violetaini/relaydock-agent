@@ -7131,7 +7131,18 @@ func (h *ManageHandler) HandleNginxRemoveStream(w http.ResponseWriter, r *http.R
 
 func defaultAgentUpgradeReleaseResolver(ctx context.Context, currentVersion string) (string, error) {
 	client := &http.Client{Timeout: agentUpgradeMetadataTimeout}
-	return resolveAgentUpgradeRelease(ctx, client, agentLatestReleaseAPIURL, currentVersion)
+	tag, apiErr := resolveAgentUpgradeRelease(ctx, client, agentLatestReleaseAPIURL, currentVersion)
+	if apiErr == nil {
+		return tag, nil
+	}
+	// If direct api.github.com fails (common on China/IPv6 OpenWrt routers), try release Atom feed through mirrors.
+	for _, mirror := range portableMetadataMirrors() {
+		feedURL := strings.TrimRight(mirror, "/") + "/https://github.com/violetaini/relaydock-agent/releases.atom"
+		if fallbackTag, err := resolveAgentUpgradeReleaseFromAtom(ctx, client, feedURL, currentVersion); err == nil {
+			return fallbackTag, nil
+		}
+	}
+	return "", apiErr
 }
 
 // resolveAgentUpgradeRelease obtains an immutable GitHub release tag before an

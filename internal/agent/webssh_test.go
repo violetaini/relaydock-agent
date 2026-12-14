@@ -52,4 +52,10 @@ func TestWebSSHAgentAcceptsOnlyBoundedTerminalInput(t *testing.T) {
 		applyWebSSHInput(terminal, websocket.BinaryMessage, make([]byte, webSSHMaxFrame+1)) {
 		t.Fatal("invalid terminal frame was accepted")
 	}
+
+	longPaste := strings.Repeat("curl -fsSL https://example.test/openwrt.sh | sh;", 4)
+	terminal.Reset()
+	if !applyWebSSHInput(terminal, websocket.BinaryMessage, []byte(longPaste)) || terminal.String() != longPaste {
+		t.Fatalf("paced paste corrupted payload: got %q, want %q", terminal.String(), longPaste)
+	}
 }

@@ -194,10 +194,33 @@ func (c *Client) runWebSSH(control context.Context, invitation webSSHInvitation)
 	}
 }
 
-func applyWebSSHInput(terminal webSSHTerminal, kind int, payload []byte) bool {
-	if kind == websocket.BinaryMessage && len(payload) > 0 && len(payload) <= webSSHMaxFrame {
+const webSSHPasteChunkBytes = 32
+
+func writeWebSSHPaced(terminal webSSHTerminal, payload []byte) bool {
+	if len(payload) <= webSSHPasteChunkBytes {
 		n, err := terminal.Write(payload)
 		return err == nil && n == len(payload)
+	}
+	for offset := 0; offset < len(payload); offset += webSSHPasteChunkBytes {
+		end := offset + webSSHPasteChunkBytes
+		if end > len(payload) {
+			end = len(payload)
+		}
+		chunk := payload[offset:end]
+		n, err := terminal.Write(chunk)
+		if err != nil || n != len(chunk) {
+			return false
+		}
+		if end < len(payload) {
+			time.Sleep(4 * time.Millisecond)
+		}
+	}
+	return true
+}
+
+func applyWebSSHInput(terminal webSSHTerminal, kind int, payload []byte) bool {
+	if kind == websocket.BinaryMessage && len(payload) > 0 && len(payload) <= webSSHMaxFrame {
+		return writeWebSSHPaced(terminal, payload)
 	}
 	var size struct {
 		Cols uint16 `json:"cols"`

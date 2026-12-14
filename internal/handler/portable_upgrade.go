@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"log"
@@ -15,12 +16,88 @@ import (
 
 	"github.com/violetaini/relaydock-agent/internal/selfupdate"
 	"github.com/violetaini/relaydock-agent/internal/util"
+	"github.com/violetaini/relaydock-agent/internal/version"
 )
 
 const portableUpgradeMaxBinaryBytes = 128 << 20
 
 func shouldUsePortableSelfUpgrade() bool {
 	return util.IsPortableAgent() || runtime.GOOS == "windows"
+}
+
+func normalizePortableProxyBase(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(strings.ToLower(trimmed), "https://") {
+		return ""
+	}
+	return strings.TrimRight(trimmed, "/")
+}
+
+func portableMetadataMirrors() []string {
+	var mirrors []string
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		n := normalizePortableProxyBase(raw)
+		if n != "" && !seen[n] {
+			seen[n] = true
+			mirrors = append(mirrors, n)
+		}
+	}
+	add(os.Getenv("RELAYDOCK_GITHUB_PROXY"))
+	add("https://ghfast.top")
+	add("https://gh-proxy.org")
+	return mirrors
+}
+
+func resolveAgentUpgradeReleaseFromAtom(ctx context.Context, client *http.Client, feedURL, currentVersion string) (string, error) {
+	if client == nil {
+		return "", fmt.Errorf("release metadata client is unavailable")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("build release feed request: %w", err)
+	}
+	req.Header.Set("Accept", "application/atom+xml, application/xml, text/xml")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch release feed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("release feed returned HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, agentUpgradeMetadataMaxBytes))
+	if err != nil {
+		return "", fmt.Errorf("read release feed: %w", err)
+	}
+	var feed struct {
+		Entries []struct {
+			Title string `xml:"title"`
+			ID    string `xml:"id"`
+		} `xml:"entry"`
+	}
+	if err := xml.Unmarshal(body, &feed); err != nil {
+		return "", fmt.Errorf("parse release feed: %w", err)
+	}
+	for _, entry := range feed.Entries {
+		candidate := strings.TrimSpace(entry.Title)
+		if candidate == "" && strings.Contains(entry.ID, "/") {
+			candidate = entry.ID[strings.LastIndex(entry.ID, "/")+1:]
+		}
+		latestVersion, err := version.NormalizeStable(candidate)
+		if err != nil {
+			continue
+		}
+		comparison, err := version.CompareStable(currentVersion, latestVersion)
+		if err != nil {
+			return "", fmt.Errorf("compare current and release versions: %w", err)
+		}
+		if comparison >= 0 {
+			return "", fmt.Errorf("refusing to replace current version %s with feed latest %s: target is not newer", currentVersion, latestVersion)
+		}
+		return "v" + latestVersion, nil
+	}
+	return "", fmt.Errorf("no valid stable release found in feed")
 }
 
 func portableAssetName(goos, goarch, procCPUInfo string) (string, error) {
@@ -49,25 +126,40 @@ func portableAssetName(goos, goarch, procCPUInfo string) (string, error) {
 
 func portableUpgradeDownloadURLs(baseURLs []string, releaseTag, asset string) []string {
 	urls := make([]string, 0, len(baseURLs))
+	seen := make(map[string]bool)
 	for _, base := range baseURLs {
 		trimmed := strings.TrimRight(strings.TrimSpace(base), "/")
 		if trimmed == "" {
 			continue
 		}
-		urls = append(urls, fmt.Sprintf("%s/%s/%s", trimmed, releaseTag, asset))
+		full := fmt.Sprintf("%s/%s/%s", trimmed, releaseTag, asset)
+		if seen[full] {
+			continue
+		}
+		seen[full] = true
+		urls = append(urls, full)
 	}
 	return urls
 }
 
 func defaultPortableReleaseMirrors() []string {
-	return []string{
-		"https://github.com/violetaini/relaydock-agent/releases/download",
-		"https://ghfast.top/https://github.com/violetaini/relaydock-agent/releases/download",
+	const directBase = "https://github.com/violetaini/relaydock-agent/releases/download"
+	var mirrors []string
+	if envProxy := normalizePortableProxyBase(os.Getenv("RELAYDOCK_GITHUB_PROXY")); envProxy != "" {
+		mirrors = append(mirrors, envProxy+"/"+directBase)
 	}
+	mirrors = append(mirrors,
+		directBase,
+		"https://ghfast.top/"+directBase,
+		"https://gh-proxy.org/"+directBase,
+	)
+	return mirrors
 }
 
 func downloadPortableFile(ctx context.Context, client *http.Client, fileURL, dstPath string, maxBytes int64) (int64, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
+	reqCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fileURL, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -100,6 +192,43 @@ func downloadPortableFile(ctx context.Context, client *http.Client, fileURL, dst
 	return n, nil
 }
 
+func copyFileAtomicTarget(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(dst, src)
+	closeErr := dst.Close()
+	if copyErr != nil {
+		_ = os.Remove(dstPath)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(dstPath)
+		return closeErr
+	}
+	return nil
+}
+
+func choosePortableStagingDir(workDir string, existingSize int64) string {
+	freeWork, ok := availableBytesAt(workDir)
+	if !ok || existingSize <= 0 || freeWork >= uint64(existingSize)+16*(1<<20) {
+		return workDir
+	}
+	tempDir := os.TempDir()
+	if tempDir != "" && tempDir != workDir {
+		if freeTmp, okTmp := availableBytesAt(tempDir); okTmp && freeTmp > freeWork {
+			return tempDir
+		}
+	}
+	return workDir
+}
+
 func installUpgradedExecutable(goos, selfPath, stagedPath string) error {
 	if goos == "windows" {
 		oldPath := selfPath + ".old"
@@ -116,7 +245,22 @@ func installUpgradedExecutable(goos, selfPath, stagedPath string) error {
 	if err := os.Chmod(stagedPath, 0755); err != nil {
 		return fmt.Errorf("chmod staged executable: %w", err)
 	}
-	if err := os.Rename(stagedPath, selfPath); err != nil {
+	if err := os.Rename(stagedPath, selfPath); err == nil {
+		return nil
+	}
+	// Cross-filesystem (/tmp -> overlay flash) or low flash space: release running
+	// binary path (inode remains mapped in process memory) before copying into flash.
+	_ = os.Remove(selfPath)
+	localTmp := selfPath + ".new"
+	if err := copyFileAtomicTarget(stagedPath, localTmp); err != nil {
+		return fmt.Errorf("stage cross-filesystem executable: %w", err)
+	}
+	if err := os.Chmod(localTmp, 0755); err != nil {
+		_ = os.Remove(localTmp)
+		return fmt.Errorf("chmod staged executable: %w", err)
+	}
+	if err := os.Rename(localTmp, selfPath); err != nil {
+		_ = os.Remove(localTmp)
 		return fmt.Errorf("replace executable: %w", err)
 	}
 	return nil
@@ -158,9 +302,18 @@ func (h *ManageHandler) handlePortableAgentUpgradeStream(w http.ResponseWriter, 
 	}
 	selfPath := resolveAgentSelfExecPath(rawSelfPath)
 	workDir := filepath.Dir(selfPath)
-	tmpBin, err := os.CreateTemp(workDir, ".relaydock-upgrade-*.bin")
+	var selfSize int64
+	if st, statErr := os.Stat(selfPath); statErr == nil {
+		selfSize = st.Size()
+	}
+	stageDir := choosePortableStagingDir(workDir, selfSize)
+	tmpBin, err := os.CreateTemp(stageDir, ".relaydock-upgrade-*.bin")
+	if err != nil && stageDir != os.TempDir() {
+		stageDir = os.TempDir()
+		tmpBin, err = os.CreateTemp(stageDir, ".relaydock-upgrade-*.bin")
+	}
 	if err != nil {
-		fail("Cannot allocate staging file in " + workDir + ": " + err.Error())
+		fail("Cannot allocate staging file in " + stageDir + ": " + err.Error())
 		return
 	}
 	tmpBinPath := tmpBin.Name()
@@ -175,9 +328,9 @@ func (h *ManageHandler) handlePortableAgentUpgradeStream(w http.ResponseWriter, 
 	defer cancel()
 
 	client := &http.Client{
-		Timeout: 180 * time.Second,
 		Transport: &http.Transport{
-			DialContext: (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
+			DialContext:           (&net.Dialer{Timeout: 12 * time.Second}).DialContext,
+			ResponseHeaderTimeout: 12 * time.Second,
 		},
 	}
 
