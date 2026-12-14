@@ -50,6 +50,7 @@ sign-local.sh
 !internal/agent/token_update_test.go
 !internal/agent/xray_version_capability_test.go
 !internal/agent/cert_reload_test.go
+!internal/agent/hostinfo_test.go
 !internal/agent/user_agent_compat_test.go
 !internal/constants/user_agent_test.go
 !internal/handler/nginx_reuse_test.go

@@ -11,6 +11,11 @@ import (
 func readHostCPUTimes() (cpuTimes, bool)   { return readCPUTimes() }
 func readHostMemory() (int64, int64, bool) { return readMem() }
 func readHostLoadAvg() string              { return readLoadAvg() }
+func readHostProcessCount() int            { return 0 }
+
+func readHostUptimeSec() int64 {
+	return parseProcUptimeFile("/proc/uptime")
+}
 
 func (c *Client) getSystemNetworkStats() (int64, int64) {
 	return readProcNetworkStats()

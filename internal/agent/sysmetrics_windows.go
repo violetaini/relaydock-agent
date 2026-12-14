@@ -3,6 +3,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -12,6 +13,7 @@ var (
 	kernel32             = windows.NewLazySystemDLL("kernel32.dll")
 	getSystemTimes       = kernel32.NewProc("GetSystemTimes")
 	globalMemoryStatusEx = kernel32.NewProc("GlobalMemoryStatusEx")
+	getTickCount64       = kernel32.NewProc("GetTickCount64")
 )
 
 func readHostCPUTimes() (cpuTimes, bool) {
@@ -44,6 +46,39 @@ func readHostMemory() (used, total int64, ok bool) {
 }
 
 func readHostLoadAvg() string { return "" }
+
+func readHostProcessCount() int {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return 0
+	}
+	defer windows.CloseHandle(snap)
+
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(snap, &entry); err != nil {
+		return 0
+	}
+	count := 1
+	for windows.Process32Next(snap, &entry) == nil {
+		count++
+	}
+	return count
+}
+
+func readHostUptimeSec() int64 {
+	r1, r2, _ := getTickCount64.Call()
+	var ms uint64
+	if runtime.GOARCH == "386" {
+		ms = uint64(r1) | (uint64(r2) << 32)
+	} else {
+		ms = uint64(r1)
+	}
+	if ms == 0 {
+		return 0
+	}
+	return int64(ms / 1000)
+}
 
 func readDisk() (used, total int64, ok bool) {
 	root := filepath.VolumeName(os.Getenv("SystemRoot"))

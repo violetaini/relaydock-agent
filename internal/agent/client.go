@@ -691,6 +691,7 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 	probeSwitchReady, probeSwitchReason := c.probeSwitchDiagnostic()
 	capabilities["probe_switch_v1"] = probeSwitchReady
 	capabilities[constants.CapabilityWebSSHFilesV1] = rpcAvailable && !util.IsPortableAgent()
+	hostInfo := detectHostInfo()
 	authPayload, _ := json.Marshal(map[string]any{
 		"token":               c.currentToken(),
 		"public_ipv4":         publicIPv4,
@@ -701,6 +702,12 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 		"xray_ready":          c.embeddedXray != nil && c.embeddedXray.IsRunning(),
 		"xray_mode":           c.config.XrayMode,    // 上报当前运行模式,主控据此校正 embedded→external 漂移
 		"probe_switch_detail": probeSwitchReason,
+		"os_name":             hostInfo.OSName,
+		"os_version":          hostInfo.OSVersion,
+		"host_arch":           hostInfo.HostArch,
+		"cpu_model":           hostInfo.CPUModel,
+		"cpu_cores":           hostInfo.CPUCores,
+		"uptime_sec":          readHostUptimeSec(),
 		"capabilities":        capabilities,
 	})
 

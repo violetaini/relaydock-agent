@@ -1,9 +1,13 @@
 package agent
 
 import (
+	"fmt"
+	"math"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // 伪装探针「真数据」的系统指标采集:CPU 使用率 / 内存 / 硬盘。
@@ -17,6 +21,13 @@ type ProbeSysMetrics struct {
 	MemTotal  int64   `json:"mem_total"`
 	DiskUsed  int64   `json:"disk_used"`
 	DiskTotal int64   `json:"disk_total"`
+	// 主机元数据与实时运行时长:用于探针卡片 OS 图标及详情页系统/硬件信息展示。
+	OSName    string `json:"os_name,omitempty"`
+	OSVersion string `json:"os_version,omitempty"`
+	HostArch  string `json:"host_arch,omitempty"`
+	CPUModel  string `json:"cpu_model,omitempty"`
+	CPUCores  int    `json:"cpu_cores,omitempty"`
+	UptimeSec int64  `json:"uptime_sec,omitempty"`
 	// 掩码:agent 只采开启项,主控据此决定填哪些字段(避免未采集的 0 值被当真实数据)。
 	HasCPU  bool `json:"has_cpu"`
 	HasMem  bool `json:"has_mem"`
@@ -31,11 +42,21 @@ type cpuTimes struct {
 
 // sysMetricsCollector 保存上次 CPU 快照用于差分。非并发安全,由单个采集 goroutine 独占。
 type sysMetricsCollector struct {
-	lastCPU    cpuTimes
-	hasLastCPU bool
+	lastCPU      cpuTimes
+	hasLastCPU   bool
+	lastSampleAt time.Time
+	hasLoadEWMA  bool
+	load1        float64
+	load5        float64
+	load15       float64
+	hostInfo     HostInfo
 }
 
-func newSysMetricsCollector() *sysMetricsCollector { return &sysMetricsCollector{} }
+func newSysMetricsCollector() *sysMetricsCollector {
+	return &sysMetricsCollector{
+		hostInfo: detectHostInfo(),
+	}
+}
 
 // cpuPct 是纯函数:两次 /proc/stat 快照差分算 CPU 使用率百分比。
 // busy = Δtotal - Δidle; pct = busy/Δtotal*100。Δtotal<=0(异常/首次)返回 0。
@@ -129,15 +150,27 @@ func readLoadAvg() string {
 // sample 采集开启项。cpu/mem/disk 分别由开关控制,只采开启的,未开启项 HasX=false。
 // CPU% 需两次采样差分:首次调用(无基线)返回 HasCPU=true 但 CPUPct=0 并存基线,下次才有真实值。
 func (c *sysMetricsCollector) sample(cpu, mem, disk bool) ProbeSysMetrics {
-	var m ProbeSysMetrics
+	now := time.Now()
+	if c.hostInfo.OSName == "" && c.hostInfo.HostArch == "" {
+		c.hostInfo = detectHostInfo()
+	}
+	m := ProbeSysMetrics{
+		OSName:    c.hostInfo.OSName,
+		OSVersion: c.hostInfo.OSVersion,
+		HostArch:  c.hostInfo.HostArch,
+		CPUModel:  c.hostInfo.CPUModel,
+		CPUCores:  c.hostInfo.CPUCores,
+		UptimeSec: readHostUptimeSec(),
+	}
 	if cpu {
 		if cur, ok := readHostCPUTimes(); ok {
-			if c.hasLastCPU {
+			hadPrev := c.hasLastCPU
+			if hadPrev {
 				m.CPUPct = cpuPct(c.lastCPU, cur)
 			}
 			c.lastCPU = cur
 			c.hasLastCPU = true
-			m.LoadAvg = readHostLoadAvg()
+			m.LoadAvg = c.sampleLoadAvg(now, m.CPUPct, hadPrev)
 			m.HasCPU = true
 		}
 	}
@@ -152,4 +185,54 @@ func (c *sysMetricsCollector) sample(cpu, mem, disk bool) ProbeSysMetrics {
 		}
 	}
 	return m
+}
+
+func (c *sysMetricsCollector) sampleLoadAvg(now time.Time, cpuPct float64, hasCPUDelta bool) string {
+	if raw := readHostLoadAvg(); raw != "" {
+		return raw
+	}
+	l1, l5, l15 := c.updateLoadEWMA(now, cpuPct, hasCPUDelta, runtime.NumCPU())
+	procs := readHostProcessCount()
+	if procs > 0 {
+		return fmt.Sprintf("%.2f %.2f %.2f 1/%d", l1, l5, l15, procs)
+	}
+	if c.hasLoadEWMA {
+		return fmt.Sprintf("%.2f %.2f %.2f", l1, l5, l15)
+	}
+	return ""
+}
+
+func (c *sysMetricsCollector) updateLoadEWMA(now time.Time, cpuPct float64, hasCPUDelta bool, cores int) (float64, float64, float64) {
+	if cores <= 0 {
+		cores = 1
+	}
+	if !hasCPUDelta {
+		c.lastSampleAt = now
+		return c.load1, c.load5, c.load15
+	}
+	if cpuPct < 0 {
+		cpuPct = 0
+	}
+	instLoad := (cpuPct / 100.0) * float64(cores)
+	if !c.hasLoadEWMA {
+		c.load1, c.load5, c.load15 = instLoad, instLoad, instLoad
+		c.hasLoadEWMA = true
+		c.lastSampleAt = now
+		return c.load1, c.load5, c.load15
+	}
+	dt := now.Sub(c.lastSampleAt).Seconds()
+	if dt < 1 {
+		dt = 1
+	} else if dt > 300 {
+		dt = 300
+	}
+	c.lastSampleAt = now
+	decay := func(prev, tau float64) float64 {
+		a := math.Exp(-dt / tau)
+		return prev*a + instLoad*(1-a)
+	}
+	c.load1 = decay(c.load1, 60)
+	c.load5 = decay(c.load5, 300)
+	c.load15 = decay(c.load15, 900)
+	return c.load1, c.load5, c.load15
 }
