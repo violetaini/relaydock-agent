@@ -11,3 +11,9 @@ func DetachedProcessAttributes() *syscall.SysProcAttr {
 func ReplaceCurrentProcess(path string, args, env []string) error {
 	return syscall.Exec(path, args, env)
 }
+
+func CleanupStaleUpgradeArtifacts() {}
+
+func SpawnDetachedWindowsRestart(string, []string) error {
+	return syscall.ENOSYS
+}

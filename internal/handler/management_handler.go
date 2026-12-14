@@ -7209,6 +7209,10 @@ func (h *ManageHandler) HandleAgentUpgradeStream(w http.ResponseWriter, r *http.
 		return
 	}
 	log.Printf("[Manage] Starting Agent upgrade (stream) to %s...", releaseTag)
+	if shouldUsePortableSelfUpgrade() {
+		h.handlePortableAgentUpgradeStream(w, r, releaseTag)
+		return
+	}
 	// 升级流程:
 	//   1. 脚本里只做"下载 + 校验 + 替换二进制",不再嵌入 `systemctl restart`
 	//      (旧实现把 systemctl restart 放在 nohup bash 里,bash 在 relaydock-agent.service 的 cgroup,

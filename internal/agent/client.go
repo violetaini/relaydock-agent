@@ -751,6 +751,7 @@ func advertisedCapabilities(rpcAvailable, agentUninstallV2Supported, wireGuardPe
 		"rpc":                                      rpcAvailable,
 		"stream":                                   rpcAvailable,
 		constants.CapabilityAgentUninstallV2:       agentUninstallV2Supported,
+		constants.CapabilityAgentSelfUpgrade:       rpcAvailable,
 		constants.CapabilityXrayVersionSelectV1:    !util.IsPortableAgent(),
 		constants.CapabilityXrayAuthorizationV2:    true,
 		constants.CapabilityWireGuardPeerUsersV1:   wireGuardPeerUsersSupported,

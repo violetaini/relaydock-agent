@@ -280,6 +280,7 @@ func main() {
 	if *portable {
 		configurePortableAgent(cfg, cfgFile)
 	}
+	util.CleanupStaleUpgradeArtifacts()
 
 	if cfg.XrayMode == config.XrayModeProbe {
 		runProbe(cfg, cfgFile, *readyFile)

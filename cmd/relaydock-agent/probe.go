@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"sync"
@@ -11,11 +12,21 @@ import (
 
 	"github.com/violetaini/relaydock-agent/internal/agent"
 	"github.com/violetaini/relaydock-agent/internal/config"
+	"github.com/violetaini/relaydock-agent/internal/constants"
+	"github.com/violetaini/relaydock-agent/internal/handler"
 )
 
 func runProbe(cfg *config.Config, configPath, readyFile string) {
 	client := agent.NewClient(cfg)
 	client.SetConfigPath(configPath)
+	manageHandler := handler.NewManageHandler(cfg.Token, cfg.RestartMethod, cfg.RestartCommand)
+	manageHandler.SetConfigPath(configPath)
+	manageHandler.SetMasterURL(cfg.MasterURL)
+	manageHandler.SetXrayMode(cfg.XrayMode)
+	mux := http.NewServeMux()
+	mux.HandleFunc(constants.PathChildSystemInfo, manageHandler.HandleSystemInfo)
+	mux.HandleFunc(constants.PathChildAgentUpgradeStream, manageHandler.HandleAgentUpgradeStream)
+	client.SetRPCMux(mux)
 	log.Print("Starting RelayDock monitoring probe")
 	if readyFile != "" {
 		runPortableClient(client, readyFile)
