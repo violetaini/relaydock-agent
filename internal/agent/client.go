@@ -2115,6 +2115,24 @@ func (s *LicenseStatus) HasFeature(name string) bool {
 	return false
 }
 
+// Probes only need one streamed RPC. Do not open the rest of the management mux.
+func allowProbeMessage(kind string, raw json.RawMessage, encrypted bool) bool {
+	if !encrypted {
+		return false
+	}
+	switch kind {
+	case WSMsgTypeTokenUpdate, WSMsgTypeConfigUpdate, WSMsgTypeHeartbeatAck, "webssh_open_v1", "probe_switch_v1":
+		return true
+	case WSMsgTypeRPCCall:
+		var call WSRPCCallPayload
+		return json.Unmarshal(raw, &call) == nil && call.RequestID != "" && call.Stream &&
+			call.Method == http.MethodPost && call.Path == constants.PathChildAgentUpgradeStream &&
+			call.Query == "" && len(call.Body) == 0
+	default:
+		return false
+	}
+}
+
 // 处理主控端下发的消息。
 func (c *Client) handleMessage(ctx context.Context, conn *websocket.Conn, message []byte, encrypted bool) {
 	var msg struct {
@@ -2127,15 +2145,8 @@ func (c *Client) handleMessage(ctx context.Context, conn *websocket.Conn, messag
 		return
 	}
 
-	if c.config.XrayMode == config.XrayModeProbe {
-		switch msg.Type {
-		case WSMsgTypeTokenUpdate, WSMsgTypeConfigUpdate, WSMsgTypeHeartbeatAck, "webssh_open_v1", "probe_switch_v1":
-			if !encrypted {
-				return
-			}
-		default:
-			return
-		}
+	if c.config.XrayMode == config.XrayModeProbe && !allowProbeMessage(msg.Type, msg.Payload, encrypted) {
+		return
 	}
 
 	switch msg.Type {
