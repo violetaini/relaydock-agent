@@ -81,15 +81,33 @@ trap 'rm -f "$TMP" "$TMP.sig" "$RELEASE_JSON"' EXIT
 
 # 3. 解析目标版本 path(URL 前缀由镜像链各自接上)。latest 先解析为固定 tag，
 # 这样下载时不会因 GitHub latest 指向变化而绕过版本比较。
-if [ "$TARGET" = "latest" ]; then
+PROXY_BASES=()
+proxy="${RELAYDOCK_GITHUB_PROXY:-}"
+if [[ -n "$proxy" ]]; then
+    [[ "$proxy" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._~%/-]*)?$ ]] || err "GitHub 代理必须是 HTTPS 地址"
+    PROXY_BASES+=("${proxy%/}/")
+fi
+PROXY_BASES+=("")
+for base in https://ghfast.top/ https://gh-proxy.org/; do
+    [[ "$base" == "${proxy%/}/" ]] || PROXY_BASES+=("$base")
+done
+fetch() {
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 10 --max-time 60 -o "$RELEASE_JSON" "https://api.github.com/repos/${REPO}/releases/latest"
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time "$3" --speed-time 15 --speed-limit 1024 -o "$2" "$1"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q --connect-timeout=10 --read-timeout=60 -O "$RELEASE_JSON" "https://api.github.com/repos/${REPO}/releases/latest"
+        timeout "$3" wget -q --tries=1 --connect-timeout=8 --read-timeout=15 -O "$2" "$1"
     else
-        err "没有 curl/wget,无法读取 GitHub 最新版本"
+        err "没有 curl/wget,无法下载"
     fi
-    TAG="$(sed -n 's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$RELEASE_JSON" | head -n 1)"
+}
+if [ "$TARGET" = "latest" ]; then
+    TAG=""
+    for base in "${PROXY_BASES[@]}"; do
+        fetch "${base}https://api.github.com/repos/${REPO}/releases/latest" "$RELEASE_JSON" 12 || continue
+        TAG="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$RELEASE_JSON" | head -n 1)"
+        if is_stable_version "${TAG#v}"; then break; fi
+        TAG=""
+    done
     [ -n "$TAG" ] || err "无法解析 GitHub 最新 release tag"
     log "目标: GitHub latest ($TAG)"
 else
@@ -106,57 +124,26 @@ if (( comparison <= 0 )); then
 fi
 PATH_SUFFIX="releases/download/v${TARGET_VERSION}/relaydock-agent-linux-${ARCH_NAME}"
 
-# 4. 下载到临时位置(--max-time 防止网络卡死无限等)
-# 镜像链 — GitHub 优先,失败再自动降级到 CDN 代理。纯 v6 机器直连 github 会"network is unreachable"
-# (release binary 重定向到无 AAAA 的 objects.githubusercontent.com),会快速失败后降级到
-# ghproxy/gh-proxy(v4+v6 双栈反代)。
-MIRRORS=(
-    "https://github.com/${REPO}/${PATH_SUFFIX}"
-    "https://ghfast.top/https://github.com/${REPO}/${PATH_SUFFIX}"
-)
-download_ok=0
-for URL in "${MIRRORS[@]}"; do
-    log "下载 $URL ..."
-    if command -v curl >/dev/null 2>&1; then
-        if curl -fsSL --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 180 -o "$TMP" "$URL"; then
-            download_ok=1; break
-        fi
-    elif command -v wget >/dev/null 2>&1; then
-        if wget -q --tries=3 --connect-timeout=10 --read-timeout=180 -O "$TMP" "$URL"; then
-            download_ok=1; break
-        fi
-    else
-        err "没有 curl/wget,无法下载"
+# 4. 对每个来源成对下载并验签，失败时不复用旧签名。
+SIG="$TMP.sig"
+verified=0
+command -v timeout >/dev/null 2>&1 || err "系统缺少 timeout，拒绝升级"
+for base in "${PROXY_BASES[@]}"; do
+    URL="${base}https://github.com/${REPO}/${PATH_SUFFIX}"
+    log "下载 ${base:-GitHub} $TAG ..."
+    budget=90
+    if [[ -z "$base" ]]; then budget=40; fi
+    if fetch "$URL" "$TMP" "$budget" && fetch "${URL}.sig" "$SIG" 12 &&
+       timeout 15 "$BIN" __verify-update "$TMP" "$SIG"; then
+        verified=1
+        break
     fi
-    log "  → 该镜像失败,尝试下一个..."
+    log "下载或验签失败，尝试下一个来源"
 done
-[ "$download_ok" = "1" ] || err "所有镜像均下载失败(GitHub + ghproxy + gh-proxy 全部不可达)"
+[ "$verified" = 1 ] || err "所有来源均未能提供可验签的升级文件，拒绝升级"
 SIZE=$(du -h "$TMP" | cut -f1)
 NEW_MD5=$(md5sum "$TMP" | awk '{print $1}')
-log "下载完成: $SIZE, md5=$NEW_MD5"
-
-# 4b. 签名校验:下载同名 .sig,用【已装】agent 的内嵌公钥验签(私钥离线,主控/本仓库都没有)。
-# 当前版本已通过 __version 门槛,也必须支持 __verify-update；任何缺失、超时或
-# 校验错误都 fail closed，不能让手动脚本绕过面板升级入口的签名要求。
-SIG="$TMP.sig"
-sig_ok=0
-for URL in "${MIRRORS[@]}"; do
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 10 --max-time 60 -o "$SIG" "${URL}.sig" && { sig_ok=1; break; }
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q --connect-timeout=10 --read-timeout=60 -O "$SIG" "${URL}.sig" && { sig_ok=1; break; }
-    fi
-done
-if [ "$sig_ok" = 1 ] && [ -x "$BIN" ] && command -v timeout >/dev/null 2>&1; then
-    log "校验签名..."
-    set +e
-    VOUT=$(timeout 15 "$BIN" __verify-update "$TMP" "$SIG" 2>&1); VRC=$?
-    set -e
-    [ "$VRC" = 0 ] || err "签名校验失败或无法完成(rc=$VRC,拒绝升级): $VOUT"
-    log "✅ 签名校验通过"
-else
-    err "未获取到签名、当前 Agent 不可执行或系统缺少 timeout，拒绝升级"
-fi
+log "下载完成，签名校验通过，大小 $SIZE"
 
 # 5. 与现有 binary 对比;一样就不动
 if [ -f "$BIN" ]; then

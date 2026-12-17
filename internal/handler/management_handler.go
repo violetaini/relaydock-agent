@@ -48,7 +48,7 @@ var nginxInstalling atomic.Bool
 
 const (
 	agentLatestReleaseAPIURL     = "https://api.github.com/repos/violetaini/relaydock-agent/releases/latest"
-	agentUpgradeMetadataTimeout  = 15 * time.Second
+	agentUpgradeMetadataTimeout  = 8 * time.Second
 	agentUpgradeMetadataMaxBytes = 1 << 20
 	maxXrayInstallRequestBytes   = 4096
 	xrayInstallScript            = `set -euo pipefail
@@ -7146,7 +7146,7 @@ func defaultAgentUpgradeReleaseResolver(ctx context.Context, currentVersion stri
 }
 
 // resolveAgentUpgradeRelease obtains an immutable GitHub release tag before an
-// upgrade script starts. Both the metadata and versions are validated so a
+// upgrade starts. Both the metadata and versions are validated so a
 // missing or malformed response cannot turn into a replacement attempt.
 func resolveAgentUpgradeRelease(ctx context.Context, client *http.Client, releaseAPIURL, currentVersion string) (string, error) {
 	if client == nil {
@@ -7213,85 +7213,18 @@ func (h *ManageHandler) HandleAgentUpgradeStream(w http.ResponseWriter, r *http.
 	if resolver == nil {
 		resolver = defaultAgentUpgradeReleaseResolver
 	}
-	releaseTag, err := resolver(r.Context(), version.Version)
+	// Keep metadata, downloads and installation inside the panel's five-minute RPC.
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Minute+30*time.Second)
+	defer cancel()
+	r = r.WithContext(ctx)
+	releaseTag, err := resolver(ctx, version.Version)
 	if err != nil {
 		log.Printf("[Manage] Refusing Agent upgrade: %v", err)
 		writeError(w, http.StatusConflict, "Refusing Agent upgrade: "+err.Error())
 		return
 	}
 	log.Printf("[Manage] Starting Agent upgrade (stream) to %s...", releaseTag)
-	if shouldUsePortableSelfUpgrade() {
-		h.handlePortableAgentUpgradeStream(w, r, releaseTag)
-		return
-	}
-	// 升级流程:
-	//   1. 脚本里只做"下载 + 校验 + 替换二进制",不再嵌入 `systemctl restart`
-	//      (旧实现把 systemctl restart 放在 nohup bash 里,bash 在 relaydock-agent.service 的 cgroup,
-	//       systemd 杀 cgroup 时把 bash 也杀掉,/tmp 文件不会清理,且偶发不重启 — 见 port/xray_mode 切换
-	//       同款问题的修复)
-	//   2. 脚本退出 → sseStreamCmd 收到 complete → goroutine 里 os.Exit(0)
-	//   3. systemd Restart=always 拉起新二进制(/usr/local/bin/relaydock-agent 已经被脚本里的 cp 覆盖)
-	script := agentUpgradeScript
-	script = strings.ReplaceAll(script, "__AGENT_RELEASE_TAG__", releaseTag)
-	// 整个升级流程兜底超时 5 分钟 — 包括 GitHub 下载、二进制写入、SSE 流。
-	// 之前没设上限,sseStreamCmd 卡在 cmd.Wait + SSE 写之间能挂 2+ 天不释放 handler 协程
-	// (us-a.2ha.me 实例:"Starting Agent upgrade" 日志后再无任何后续日志,goroutine 永久泄漏)。
-	// CommandContext 收到 cancel 会 SIGKILL bash,sseStreamCmd 在 r.Context().Done() 分支返回,
-	// streamDone 写 false → 日志 "script failed" → handler 干净退出。
-	upgradeCtx, upgradeCancel := context.WithTimeout(r.Context(), 5*time.Minute)
-	defer upgradeCancel()
-	cmdReq := r.Clone(upgradeCtx)
-	selfPath, pathErr := os.Executable()
-	if pathErr != nil {
-		writeError(w, http.StatusInternalServerError, "Cannot locate running Agent executable")
-		return
-	}
-	cmd := exec.CommandContext(upgradeCtx, "bash", "-c", script)
-	cmd.Env = append(os.Environ(), "RELAYDOCK_UPGRADE_SELF="+selfPath)
-	// sseStreamCmd 内部 Wait() 完命令才返回,所以 script 成功跑完(包括 cp 替换二进制)后这里才走到下面
-	// 用 channel 让 sseStreamCmd 阻塞期间不退出,完成后 os.Exit。
-	streamDone := make(chan bool, 1)
-	go func() {
-		sseStreamCmd(w, cmdReq, cmd, "Agent upgraded, restarting...")
-		streamDone <- (cmd.ProcessState != nil && cmd.ProcessState.Success())
-	}()
-	var success bool
-	select {
-	case success = <-streamDone:
-	case <-time.After(6 * time.Minute):
-		// 超过 sseStreamCmd 自身应该在 upgradeCtx (5min) 后退出的时间,仍未结束 → 强制兜底
-		log.Printf("[Manage] Agent upgrade hard timeout (>6min); abandoning goroutine and giving up")
-		upgradeCancel()
-		return
-	}
-	if !success {
-		log.Printf("[Manage] Agent upgrade script failed; not exiting")
-		return
-	}
-	// 升级完成后:不调 os.Exit,而是 syscall.Exec 把当前进程"原地替换"成新 binary。
-	// 优势 — 跟 supervisor 解耦:
-	//   - PID 不变 → systemd / supervise-daemon 看不到子进程退出 → 不会触发 restart → 没有
-	//     "supervisor respawn 抢 socket"的 race(OpenRC supervise-daemon 上特别明显:
-	//      rc-service restart 自己都能因为 respawn_delay race 创出双开,何况升级路径)
-	//   - 不需要 self-respawn fork → 没有"自己 fork 一个 + supervisor 又来一个"双开
-	//   - 唯一的副作用:embedded xray 在 exec 那一刹那一起死,新 binary 启动时重读 config 重建。
-	//     已经是升级的预期行为。
-	//
-	// 500ms 让 SSE complete 真的送到客户端。失败兜底 os.Exit。
-	go func(preCapturedSelfPath string) {
-		time.Sleep(500 * time.Millisecond)
-		// 必须复用脚本替换前获取到的 selfPath：在 Linux 上 mv 原子替换当前二进制后，
-		// /proc/self/exe 会变成 "... (deleted)"，再次调 os.Executable() 会返回失效路径导致 syscall.Exec ENOENT。
-		binPath := resolveAgentSelfExecPath(preCapturedSelfPath)
-		log.Printf("[Manage] Self-exec %s after upgrade (PID unchanged, no supervisor restart needed)", binPath)
-		if execErr := util.ReplaceCurrentProcess(binPath, os.Args, os.Environ()); execErr != nil {
-			// 极端情况(binary 被删 / 权限错误)走老退出路径让 supervisor 拉起
-			log.Printf("[Manage] Self-exec failed: %v; falling back to exit and let supervisor restart", execErr)
-			os.Exit(0)
-		}
-		// 正常情况下 syscall.Exec 永远不返回。代码到这里说明返回 nil 又没 exec 成功(几乎不可能),兜底退出。
-		os.Exit(0)
-	}(selfPath)
+	h.streamSignedUpgrade(w, r, releaseTag)
 }
 
 // someoneWillRestartAgent 判断当前 agent 退出后是否有外部 supervisor 会自动拉起新进程。

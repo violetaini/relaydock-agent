@@ -1,63 +1,68 @@
 package handler
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestAgentUpgradeUsesRunningExecutablePath(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("requires POSIX filesystem semantics")
+	dir := t.TempDir()
+	current := filepath.Join(dir, "custom agent")
+	staged := filepath.Join(dir, "signed agent")
+	if err := os.WriteFile(current, []byte("original"), 0755); err != nil {
+		t.Fatal(err)
 	}
-	bash, err := exec.LookPath("bash")
-	if err != nil && runtime.GOOS == "windows" {
-		bash = "C:/Program Files/Git/bin/bash.exe"
-		_, err = os.Stat(bash)
+	if err := installUpgradedExecutable("linux", current, staged); err == nil {
+		t.Fatal("missing file accepted")
 	}
-	if err != nil {
-		t.Skip("bash unavailable")
+	if got, _ := os.ReadFile(current); string(got) != "original" {
+		t.Fatal("failed install removed original")
 	}
-	for _, fail := range []bool{false, true} {
-		t.Run(map[bool]string{false: "success", true: "signature-refused"}[fail], func(t *testing.T) {
-			root := t.TempDir()
-			binDir := filepath.Join(root, "custom install")
-			mockDir := filepath.Join(root, "commands")
-			os.Mkdir(binDir, 0755)
-			os.Mkdir(mockDir, 0755)
-			current := filepath.Join(binDir, "agent")
-			original := "#!/usr/bin/env bash\n[ \"${VERIFY_FAIL:-0}\" != 1 ] && [ \"$1\" = __verify-update ]\n"
-			os.WriteFile(current, []byte(original), 0755)
-			curl := "#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do case \"$1\" in -o) out=\"$2\"; shift 2;; http*) url=\"$1\"; shift;; *) shift;; esac; done\ncase \"$url\" in *.sig) printf signature >\"$out\";; *) printf new-binary >\"$out\";; esac\n"
-			os.WriteFile(filepath.Join(mockDir, "curl"), []byte(curl), 0755)
-			script := strings.ReplaceAll(agentUpgradeScript, "__AGENT_RELEASE_TAG__", "v0.4.12")
-			cmd := exec.Command(bash, "-c", script)
-			env := append(os.Environ(), "PATH="+filepath.ToSlash(mockDir)+string(os.PathListSeparator)+os.Getenv("PATH"), "RELAYDOCK_UPGRADE_SELF="+filepath.ToSlash(current), "TMPDIR="+filepath.ToSlash(root))
-			if fail {
-				env = append(env, "VERIFY_FAIL=1")
-			}
-			cmd.Env = env
-			out, err := cmd.CombinedOutput()
-			data, _ := os.ReadFile(current)
-			if fail {
-				if err == nil || string(data) != original {
-					t.Fatalf("signature rejection changed binary: %s", out)
-				}
-			} else if err != nil || string(data) != "new-binary" {
-				t.Fatalf("upgrade failed: %v %s", err, out)
-			}
-			matches, _ := filepath.Glob(filepath.Join(binDir, ".relaydock-agent.new.*"))
-			if len(matches) > 0 {
-				t.Fatal("staging file leaked")
-			}
-			matches, _ = filepath.Glob(filepath.Join(root, "relaydock-upgrade.*"))
-			if len(matches) > 0 {
-				t.Fatal("download directory leaked")
-			}
-		})
+	if err := os.WriteFile(staged, []byte("updated"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := installUpgradedExecutable("linux", current, staged); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(current); string(got) != "updated" {
+		t.Fatal("incorrect executable")
+	}
+}
+
+func TestAgentUpgradeProxyAndAsset(t *testing.T) {
+	for _, bad := range []string{"http://bad", "https://", "https://user:password@bad", "https://bad/?a", "https://bad/#fragment", "https://bad\nextra"} {
+		if normalizePortableProxyBase(bad) != "" {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	t.Setenv("RELAYDOCK_GITHUB_PROXY", "https://gh-proxy.org/")
+	asset, err := upgradeAsset("linux", "amd64", false)
+	if err != nil || asset != "relaydock-agent-linux-amd64" {
+		t.Fatal(asset, err)
+	}
+	urls := portableUpgradeDownloadURLs(defaultPortableReleaseMirrors(), "v0.4.40", asset)
+	if len(urls) != 3 || urls[0] != "https://gh-proxy.org/"+urls[1] || !strings.HasPrefix(urls[1], "https://github.com/") {
+		t.Fatal(urls)
+	}
+	t.Setenv("RELAYDOCK_GITHUB_PROXY", "")
+	if got := defaultPortableReleaseMirrors(); len(got) != 3 || !strings.HasPrefix(got[2], "https://gh-proxy.org/") {
+		t.Fatal(got)
+	}
+}
+
+func TestAgentUpgradeRejectsBadSignature(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("untrusted"))
+	}))
+	defer server.Close()
+	var messages []string
+	_, err := downloadSignedUpgrade(t.Context(), server.Client(), []string{server.URL + "/agent"}, filepath.Join(t.TempDir(), "stage"), func(msg string) { messages = append(messages, msg) })
+	if err == nil || !strings.Contains(strings.Join(messages, "\n"), "Signature verification failed") {
+		t.Fatal(messages, err)
 	}
 }
 

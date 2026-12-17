@@ -8,7 +8,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -27,10 +29,12 @@ func shouldUsePortableSelfUpgrade() bool {
 
 func normalizePortableProxyBase(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || !strings.HasPrefix(strings.ToLower(trimmed), "https://") {
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || strings.ContainsAny(trimmed, "#\\ \t\r\n") {
 		return ""
 	}
-	return strings.TrimRight(trimmed, "/")
+	return strings.TrimRight(u.String(), "/")
 }
 
 func portableMetadataMirrors() []string {
@@ -156,8 +160,30 @@ func defaultPortableReleaseMirrors() []string {
 	return mirrors
 }
 
-func downloadPortableFile(ctx context.Context, client *http.Client, fileURL, dstPath string, maxBytes int64) (int64, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+// Report bytes at most once per second. A chunked response has no percentage.
+type upgradeProgressWriter struct {
+	received, total int64
+	last            time.Time
+	emit            func(string)
+}
+
+func (w *upgradeProgressWriter) Write(p []byte) (int, error) {
+	w.received += int64(len(p))
+	if time.Since(w.last) >= time.Second || w.received == w.total {
+		w.emit(fmt.Sprintf("Download progress: %d/%d bytes", w.received, w.total))
+		w.last = time.Now()
+	}
+	return len(p), nil
+}
+
+func downloadUpgradeFile(ctx context.Context, client *http.Client, fileURL, dstPath string, maxBytes int64, emit func(string)) (int64, error) {
+	budget := 90 * time.Second
+	if strings.HasSuffix(fileURL, ".sig") {
+		budget = 12 * time.Second
+	} else if strings.HasPrefix(fileURL, "https://github.com/") {
+		budget = 40 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fileURL, nil)
 	if err != nil {
@@ -175,7 +201,11 @@ func downloadPortableFile(ctx context.Context, client *http.Client, fileURL, dst
 	if err != nil {
 		return 0, err
 	}
-	n, copyErr := io.Copy(out, io.LimitReader(resp.Body, maxBytes+1))
+	var dst io.Writer = out
+	if emit != nil {
+		dst = io.MultiWriter(out, &upgradeProgressWriter{total: resp.ContentLength, emit: emit})
+	}
+	n, copyErr := io.Copy(dst, io.LimitReader(resp.Body, maxBytes+1))
 	closeErr := out.Close()
 	if copyErr != nil {
 		_ = os.Remove(dstPath)
@@ -248,25 +278,82 @@ func installUpgradedExecutable(goos, selfPath, stagedPath string) error {
 	if err := os.Rename(stagedPath, selfPath); err == nil {
 		return nil
 	}
-	// Cross-filesystem (/tmp -> overlay flash) or low flash space: release running
-	// binary path (inode remains mapped in process memory) before copying into flash.
-	_ = os.Remove(selfPath)
-	localTmp := selfPath + ".new"
+	// Never unlink the running executable on a failed or cross-device rename.
+	f, err := os.CreateTemp(filepath.Dir(selfPath), ".relaydock-agent.new.*")
+	if err != nil {
+		return fmt.Errorf("stage local executable: %w", err)
+	}
+	localTmp := f.Name()
+	defer os.Remove(localTmp)
+	if err := f.Close(); err != nil {
+		return err
+	}
 	if err := copyFileAtomicTarget(stagedPath, localTmp); err != nil {
 		return fmt.Errorf("stage cross-filesystem executable: %w", err)
 	}
 	if err := os.Chmod(localTmp, 0755); err != nil {
-		_ = os.Remove(localTmp)
 		return fmt.Errorf("chmod staged executable: %w", err)
 	}
 	if err := os.Rename(localTmp, selfPath); err != nil {
-		_ = os.Remove(localTmp)
 		return fmt.Errorf("replace executable: %w", err)
 	}
 	return nil
 }
 
-func (h *ManageHandler) handlePortableAgentUpgradeStream(w http.ResponseWriter, r *http.Request, releaseTag string) {
+func upgradeAsset(goos, goarch string, portable bool) (string, error) {
+	if portable {
+		return portableAssetName(goos, goarch, "")
+	}
+	if goos == "linux" && (goarch == "amd64" || goarch == "arm64") {
+		return "relaydock-agent-linux-" + goarch, nil
+	}
+	return "", fmt.Errorf("unsupported Agent platform: %s/%s", goos, goarch)
+}
+
+func downloadSignedUpgrade(ctx context.Context, client *http.Client, urls []string, tmpBinPath string, emit func(string)) (int64, error) {
+	tmpSigPath := tmpBinPath + ".sig"
+	defer os.Remove(tmpSigPath)
+	for i, binURL := range urls {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		// Reserve time for the remaining mirrors even when a transfer stalls.
+		attempt := 90 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			available := time.Until(deadline) - time.Duration(len(urls)-1-i)*55*time.Second
+			attempt = min(attempt, max(available, 15*time.Second))
+		}
+		origin, parseErr := url.Parse(binURL)
+		if parseErr != nil || origin.Host == "" {
+			continue
+		}
+		emit("Downloading from " + origin.Scheme + "://" + origin.Host + " ...")
+		mirrorCtx, cancel := context.WithTimeout(ctx, attempt)
+		size, err := downloadUpgradeFile(mirrorCtx, client, binURL, tmpBinPath, portableUpgradeMaxBinaryBytes, emit)
+		if err == nil {
+			_, err = downloadUpgradeFile(mirrorCtx, client, binURL+".sig", tmpSigPath, 4096, nil)
+		}
+		cancel()
+		if err != nil {
+			// A redirect URL can contain a signed query string. Never stream it.
+			if e, ok := err.(*url.Error); ok {
+				err = e.Err
+			}
+			emit(fmt.Sprintf("Mirror download failed (%v)", err))
+			continue
+		}
+		emit("Verifying signature ...")
+		if err := selfupdate.VerifyFile(tmpBinPath, tmpSigPath); err != nil {
+			emit(fmt.Sprintf("Signature verification failed (%v)", err))
+			continue
+		}
+		return size, nil
+	}
+	return 0, fmt.Errorf("All mirrors failed to provide a verified upgrade binary")
+}
+
+// Linux Agent and probe use the same signed download path as portable builds.
+func (h *ManageHandler) streamSignedUpgrade(w http.ResponseWriter, r *http.Request, releaseTag string) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -285,11 +372,9 @@ func (h *ManageHandler) handlePortableAgentUpgradeStream(w http.ResponseWriter, 
 		sseEvent(w, flusher, map[string]interface{}{"type": "complete", "success": false, "message": msg})
 	}
 
-	emit("==========================================")
-	emit("  RelayDock Portable Agent Upgrade")
-	emit("==========================================")
-
-	asset, err := portableAssetName(runtime.GOOS, runtime.GOARCH, "")
+	emit("RelayDock Agent Upgrade " + releaseTag)
+	portable := shouldUsePortableSelfUpgrade()
+	asset, err := upgradeAsset(runtime.GOOS, runtime.GOARCH, portable)
 	if err != nil {
 		fail(err.Error())
 		return
@@ -306,9 +391,12 @@ func (h *ManageHandler) handlePortableAgentUpgradeStream(w http.ResponseWriter, 
 	if st, statErr := os.Stat(selfPath); statErr == nil {
 		selfSize = st.Size()
 	}
-	stageDir := choosePortableStagingDir(workDir, selfSize)
+	stageDir := workDir
+	if portable {
+		stageDir = choosePortableStagingDir(workDir, selfSize)
+	}
 	tmpBin, err := os.CreateTemp(stageDir, ".relaydock-upgrade-*.bin")
-	if err != nil && stageDir != os.TempDir() {
+	if portable && err != nil && stageDir != os.TempDir() {
 		stageDir = os.TempDir()
 		tmpBin, err = os.CreateTemp(stageDir, ".relaydock-upgrade-*.bin")
 	}
@@ -318,52 +406,44 @@ func (h *ManageHandler) handlePortableAgentUpgradeStream(w http.ResponseWriter, 
 	}
 	tmpBinPath := tmpBin.Name()
 	_ = tmpBin.Close()
-	tmpSigPath := tmpBinPath + ".sig"
-	defer func() {
-		_ = os.Remove(tmpBinPath)
-		_ = os.Remove(tmpSigPath)
-	}()
-
-	upgradeCtx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
-	defer cancel()
-
-	client := &http.Client{
-		Transport: &http.Transport{
-			DialContext:           (&net.Dialer{Timeout: 12 * time.Second}).DialContext,
-			ResponseHeaderTimeout: 12 * time.Second,
-		},
-	}
-
-	var downloadedSize int64
-	downloadOK := false
-	for _, binURL := range portableUpgradeDownloadURLs(defaultPortableReleaseMirrors(), releaseTag, asset) {
-		emit("Downloading from " + binURL + " ...")
-		size, binErr := downloadPortableFile(upgradeCtx, client, binURL, tmpBinPath, portableUpgradeMaxBinaryBytes)
-		if binErr != nil {
-			emit(fmt.Sprintf("  -> mirror failed (%v), trying next...", binErr))
-			continue
+	defer os.Remove(tmpBinPath)
+	transport := &http.Transport{Proxy: http.ProxyFromEnvironment, TLSHandshakeTimeout: 8 * time.Second}
+	transport.DialContext = (&net.Dialer{Timeout: 8 * time.Second}).DialContext
+	transport.ResponseHeaderTimeout = 10 * time.Second
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" || len(via) >= 10 {
+			return fmt.Errorf("unsafe or excessive upgrade redirects")
 		}
-		if _, sigErr := downloadPortableFile(upgradeCtx, client, binURL+".sig", tmpSigPath, 4096); sigErr != nil {
-			emit(fmt.Sprintf("  -> signature download failed (%v), trying next...", sigErr))
-			continue
-		}
-		emit("Verifying signature ...")
-		if verifyErr := selfupdate.VerifyFile(tmpBinPath, tmpSigPath); verifyErr != nil {
-			emit(fmt.Sprintf("  -> signature verification failed (%v), trying next...", verifyErr))
-			continue
-		}
-		downloadedSize = size
-		downloadOK = true
-		break
-	}
-	if !downloadOK {
-		fail("All mirrors failed to provide a verified upgrade binary")
+		return nil
+	}}
+	urls := portableUpgradeDownloadURLs(defaultPortableReleaseMirrors(), releaseTag, asset)
+	downloadedSize, err := downloadSignedUpgrade(r.Context(), client, urls, tmpBinPath, emit)
+	if err != nil {
+		fail(err.Error())
 		return
 	}
-
 	emit(fmt.Sprintf("Download complete, binary size: %.1f MB", float64(downloadedSize)/(1024*1024)))
 	emit("Signature OK.")
 
+	// Check the signed Linux artifact itself so a stale mirror cannot replay an older release.
+	if !portable {
+		if err := os.Chmod(tmpBinPath, 0700); err != nil {
+			fail(err.Error())
+			return
+		}
+		checkCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		reported, checkErr := exec.CommandContext(checkCtx, tmpBinPath, "__version").Output()
+		cancel()
+		if checkErr != nil || "v"+strings.TrimPrefix(strings.TrimSpace(string(reported)), "v") != releaseTag {
+			fail("Signed Agent version does not match " + releaseTag)
+			return
+		}
+	}
+	if r.Context().Err() != nil {
+		fail("Agent upgrade cancelled")
+		return
+	}
 	if err := installUpgradedExecutable(runtime.GOOS, selfPath, tmpBinPath); err != nil {
 		fail(err.Error())
 		return
@@ -386,7 +466,7 @@ func (h *ManageHandler) handlePortableAgentUpgradeStream(w http.ResponseWriter, 
 			time.Sleep(250 * time.Millisecond)
 			os.Exit(0)
 		}
-		log.Printf("[Manage] Self-exec %s after portable upgrade", binPath)
+		log.Printf("[Manage] Self-exec %s after upgrade", binPath)
 		if execErr := util.ReplaceCurrentProcess(binPath, os.Args, os.Environ()); execErr != nil {
 			log.Printf("[Manage] Self-exec failed: %v; exiting for supervisor restart", execErr)
 			os.Exit(0)

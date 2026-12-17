@@ -114,21 +114,11 @@ func TestPortableUpgradeDownloadVerifyAndFallback(t *testing.T) {
 
 	urls := portableUpgradeDownloadURLs([]string{badMirror.URL, goodMirror.URL}, "v0.4.35", "relaydock-portable-windows-amd64.exe")
 	client := goodMirror.Client()
-	verified := false
-	for _, u := range urls {
-		if _, err := downloadPortableFile(t.Context(), client, u, binPath, portableUpgradeMaxBinaryBytes); err != nil {
-			continue
-		}
-		if _, err := downloadPortableFile(t.Context(), client, u+".sig", sigPath, 4096); err != nil {
-			continue
-		}
-		if err := selfupdate.VerifyFile(binPath, sigPath); err == nil {
-			verified = true
-			break
-		}
+	if _, err := downloadSignedUpgrade(t.Context(), client, urls, binPath, func(string) {}); err != nil {
+		t.Fatal(err)
 	}
-	if !verified {
-		t.Fatal("expected fallback mirror download and Ed25519 verification to succeed")
+	if _, err := os.Stat(sigPath); !os.IsNotExist(err) {
+		t.Fatal("staged signature not cleaned up")
 	}
 	got, _ := os.ReadFile(binPath)
 	if string(got) != string(payload) {
