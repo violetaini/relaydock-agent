@@ -65,6 +65,8 @@ func RegisterChildRoutes(mux *http.ServeMux, apiHandler *APIHandler, manageHandl
 	// WebSSH 隔离文件浏览与传输（仅限加密 WS RPC 通道 + 本地 WebSSH 策略放行时可用）
 	mux.HandleFunc(constants.PathChildWebSSHFiles, manageHandler.HandleWebSSHFiles)
 	mux.HandleFunc(constants.PathChildWebSSHFileChunk, manageHandler.HandleWebSSHFileChunk)
+	// 本地 expiry-guard 加密信封透传（仅限加密 WS RPC 通道，解决 NAT/IEPL 无公网入站端口场景）
+	mux.HandleFunc(constants.PathChildExpiryGuardProxy, manageHandler.HandleExpiryGuardProxy)
 
 	// WARP 出站管理 — 老版本部署 warpHandler 为 nil 时跳过(不影响其他功能)
 	if warpHandler != nil {

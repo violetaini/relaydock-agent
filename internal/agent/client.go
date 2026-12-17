@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"crypto/ed25519"
@@ -57,8 +58,9 @@ type Client struct {
 	xrayServers  []config.XrayServer
 	wsConn       *websocket.Conn
 	wsMu         sync.Mutex
-	connected    bool
-	reconnects   int
+	connected           bool
+	wsAuthenticatedOnce atomic.Bool
+	reconnects          int
 	stopCh       chan struct{}
 	wg           sync.WaitGroup
 
@@ -543,7 +545,7 @@ func (c *Client) runWebSocket(ctx context.Context) {
 			consecutiveFailures++
 			authFailures = 0 // Reset auth failures on non-auth errors
 
-			if consecutiveFailures >= maxConsecutiveFailures {
+			if consecutiveFailures >= maxConsecutiveFailures && !c.suppressInitialProbeHTTPFallback() {
 				log.Printf("[Agent] Too many WebSocket failures (%d), switching to auto mode for fallback...", consecutiveFailures)
 				c.runAutoModeLoop(ctx)
 				consecutiveFailures = 0
@@ -555,6 +557,9 @@ func (c *Client) runWebSocket(ctx context.Context) {
 		}
 
 		backoff := c.calculateBackoff()
+		if c.suppressInitialProbeHTTPFallback() && backoff > 10*time.Second {
+			backoff = 10 * time.Second
+		}
 		log.Printf("[Agent] Reconnecting in %v...", backoff)
 		c.waitWithTrafficReport(ctx, backoff)
 	}
@@ -691,6 +696,7 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 	probeSwitchReady, probeSwitchReason := c.probeSwitchDiagnostic()
 	capabilities["probe_switch_v1"] = probeSwitchReady
 	capabilities[constants.CapabilityWebSSHFilesV1] = rpcAvailable && !util.IsPortableAgent()
+	capabilities[constants.CapabilityExpiryGuardProxyV1] = rpcAvailable && !util.IsPortableAgent()
 	hostInfo := detectHostInfo()
 	authPayload, _ := json.Marshal(map[string]any{
 		"token":               c.currentToken(),
@@ -743,6 +749,7 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 		return &AuthError{Message: result.Payload.Message}
 	}
 
+	c.wsAuthenticatedOnce.Store(true)
 	return nil
 }
 
@@ -779,7 +786,7 @@ func (c *Client) performKeyExchange(conn *websocket.Conn) (*securechan.Session, 
 		return nil, err
 	}
 
-	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	conn.SetReadDeadline(time.Now().Add(constants.WebSocketReadDeadline))
 	_, message, err := conn.ReadMessage()
 	if err != nil {
 		return nil, err
@@ -1801,10 +1808,30 @@ func (c *Client) runPullModeWithTrafficReport(ctx context.Context, duration time
 //     被旧值卡住(或被 WS handleAuth 的历史 srcIP 卡住,见 173.249.198.102 现网症状)
 //   - sendSpeedHTTP 不发 → master 端 current_upload_speed / current_download_speed 停滞
 //
+func (c *Client) suppressInitialProbeHTTPFallback() bool {
+	if c == nil || c.config == nil {
+		return false
+	}
+	return c.config.XrayMode == config.XrayModeProbe &&
+		ConnectionMode(c.config.ConnectionMode) == ModeWebSocket &&
+		!c.wsAuthenticatedOnce.Load()
+}
+
 // 阈值保护:duration <= PullModeTrafficReportThreshold 时跳过入口立即跑那一发,
 // 避免短 backoff 期间 spam(ticker 仍按各自周期 fire,这是冷启动后正常节奏)。
 func (c *Client) waitWithTrafficReport(ctx context.Context, duration time.Duration) {
 	if duration <= 0 {
+		return
+	}
+
+	if c.suppressInitialProbeHTTPFallback() {
+		select {
+		case <-ctx.Done():
+		case <-c.stopCh:
+		case <-c.reconnectSignal:
+			log.Printf("[Agent] Initial probe WS backoff interrupted by reconnect signal")
+		case <-time.After(duration):
+		}
 		return
 	}
 

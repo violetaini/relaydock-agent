@@ -84,3 +84,5 @@ bin/
 !cmd/relaydock-agent/geodata_test.go
 !internal/handler/agent_upgrade_path_test.go
 !internal/handler/portable_upgrade_test.go
+!internal/agent/probe_startup_fallback_test.go
+!internal/handler/expiry_guard_proxy_test.go

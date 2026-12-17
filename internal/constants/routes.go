@@ -69,6 +69,7 @@ const (
 
 	PathChildWebSSHFiles     = "/api/child/webssh/files"
 	PathChildWebSSHFileChunk = "/api/child/webssh/files/chunk"
+	PathChildExpiryGuardProxy = "/api/child/expiry-guard/proxy"
 )
 
 const (
@@ -80,6 +81,7 @@ const (
 	CapabilityLimiterDeniedV1        = "limiter_denied_v1"
 	CapabilityForwardingSpeedLimitV1 = "forwarding_speed_limit_v1"
 	CapabilityWebSSHFilesV1          = "webssh_files_v1"
+	CapabilityExpiryGuardProxyV1     = "expiry_guard_proxy_v1"
 )
 
 const (

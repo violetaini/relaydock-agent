@@ -62,8 +62,8 @@ const (
 	AuthFailureBackoffStep      = 30 * time.Second
 	AuthFailureMaxBackoff       = 10 * time.Minute
 	AutoModePullFallbackBackoff = 30 * time.Second
-	WebSocketHandshakeTimeout   = 10 * time.Second
-	WebSocketReadDeadline       = 10 * time.Second
+	WebSocketHandshakeTimeout   = 25 * time.Second
+	WebSocketReadDeadline       = 30 * time.Second
 	WebSocketHeartbeatInterval  = 30 * time.Second
 	WebSocketIdleDeadline       = 5 * time.Minute
 	// 单次 WriteMessage 上限。没有这个会卡到 TCP retransmission(~15min),
