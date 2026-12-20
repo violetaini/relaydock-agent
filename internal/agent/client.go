@@ -102,6 +102,10 @@ type Client struct {
 	probeLatestPingAt     int64                // 最近一轮 ping 的采样时刻
 	probeLatestPingSentAt int64                // 已上报过的轮次时刻,用于去重(见 probeLatestPingSnapshot)
 	probeSys              *sysMetricsCollector // CPU% 差分需跨采样状态,单个采集协程独占
+	streamingEnabled      bool
+	streamingIntervalSec  int
+	streamingServices     []string
+	streamingLatest       []StreamingSample
 
 	// 活跃的 traffic ticker 注册表,key 是 *time.Ticker。
 	// 4 处 runXxxLoop (WebSocket / HTTP / Pull / Pull+TrafficReport) 起 ticker 时 Store,defer Delete。
@@ -401,6 +405,7 @@ func (c *Client) Start(ctx context.Context) {
 
 	// 伪装探针 ping 循环(独立于 traffic tick)。未开启 ping 时循环空转,开销可忽略。
 	go c.runProbePingLoop()
+	go c.runStreamingLoop()
 
 	mode := ConnectionMode(c.config.ConnectionMode)
 
@@ -1024,6 +1029,9 @@ func (c *Client) sendTrafficData(conn *websocket.Conn) error {
 		if lat := c.probeLatestPingSnapshot(); len(lat) > 0 {
 			payloadMap["latency"] = lat
 		}
+	}
+	if samples := c.streamingSnapshot(); len(samples) > 0 {
+		payloadMap["streaming"] = samples
 	}
 
 	payload, _ := json.Marshal(payloadMap)
@@ -2810,7 +2818,10 @@ func (c *Client) handleProbeConfigUpdate(updates map[string]string) {
 	_, hasPing := updates["probe_collect_ping"]
 	_, hasTargets := updates["probe_ping_targets"]
 	_, hasInterval := updates["probe_ping_interval_ms"]
-	if !hasCPU && !hasMem && !hasDisk && !hasPing && !hasTargets && !hasInterval {
+	_, hasStreaming := updates["streaming_enabled"]
+	_, hasStreamingInterval := updates["streaming_interval_sec"]
+	_, hasStreamingServices := updates["streaming_services"]
+	if !hasCPU && !hasMem && !hasDisk && !hasPing && !hasTargets && !hasInterval && !hasStreaming && !hasStreamingInterval && !hasStreamingServices {
 		return // 本次下发不含探针配置
 	}
 
@@ -2846,8 +2857,36 @@ func (c *Client) handleProbeConfigUpdate(updates map[string]string) {
 			c.probePingIntMs = ms
 		}
 	}
-	log.Printf("[Agent] probe config updated: cpu=%v mem=%v disk=%v ping=%v targets=%d",
-		c.probeCollectCPU, c.probeCollectMem, c.probeCollectDisk, c.probeCollectPing, len(c.probePingTargets))
+	if hasStreaming {
+		c.streamingEnabled = updates["streaming_enabled"] == "1"
+	}
+	if hasStreamingInterval {
+		if sec, err := strconv.Atoi(updates["streaming_interval_sec"]); err == nil {
+			if sec < 900 {
+				sec = 900
+			}
+			if sec > 86400 {
+				sec = 86400
+			}
+			c.streamingIntervalSec = sec
+		}
+	}
+	if hasStreamingServices {
+		var services []string
+		if json.Unmarshal([]byte(updates["streaming_services"]), &services) == nil {
+			valid := services[:0]
+			for _, svc := range services {
+				for _, known := range StreamingServices {
+					if svc == known {
+						valid = append(valid, svc)
+					}
+				}
+			}
+			c.streamingServices = valid
+		}
+	}
+	log.Printf("[Agent] probe config updated: cpu=%v mem=%v disk=%v ping=%v targets=%d streaming=%v services=%d",
+		c.probeCollectCPU, c.probeCollectMem, c.probeCollectDisk, c.probeCollectPing, len(c.probePingTargets), c.streamingEnabled, len(c.streamingServices))
 }
 
 // probeAnyEnabled 是否有任一采集项开启。
@@ -2941,6 +2980,56 @@ func (c *Client) runProbePingLoop() {
 			}
 			if len(samples) > 0 {
 				c.probeLatestPingAt = samples[len(samples)-1].At
+			}
+			c.probeMu.Unlock()
+		}
+	}
+}
+
+func (c *Client) streamingSnapshot() []StreamingSample {
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
+	if len(c.streamingLatest) == 0 {
+		return nil
+	}
+	out := make([]StreamingSample, len(c.streamingLatest))
+	copy(out, c.streamingLatest)
+	c.streamingLatest = nil
+	return out
+}
+
+// runStreamingLoop checks streaming unlock status on the configured interval
+// (default hourly). Checks are heavier and rate-sensitive, unlike ping.
+func (c *Client) runStreamingLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	var lastRun time.Time
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case now := <-ticker.C:
+			c.probeMu.Lock()
+			on := c.streamingEnabled
+			interval := c.streamingIntervalSec
+			services := append([]string(nil), c.streamingServices...)
+			c.probeMu.Unlock()
+			if !on || len(services) == 0 {
+				lastRun = time.Time{}
+				continue
+			}
+			if interval < 900 {
+				interval = 3600
+			}
+			if !lastRun.IsZero() && now.Sub(lastRun) < time.Duration(interval)*time.Second {
+				continue
+			}
+			lastRun = now
+			samples := runStreamingChecks(services)
+			c.probeMu.Lock()
+			c.streamingLatest = append(c.streamingLatest, samples...)
+			if len(c.streamingLatest) > 256 {
+				c.streamingLatest = c.streamingLatest[len(c.streamingLatest)-256:]
 			}
 			c.probeMu.Unlock()
 		}
