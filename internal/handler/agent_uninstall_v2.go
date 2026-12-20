@@ -224,8 +224,10 @@ fi
 BAOTA_NGINX_PREFIX=/www/server/nginx
 BAOTA_NGINX_BIN="$BAOTA_NGINX_PREFIX/sbin/nginx"
 BAOTA_NGINX_CONF="$BAOTA_NGINX_PREFIX/conf/nginx.conf"
-BAOTA_HTTP_LOADER=/www/server/panel/vhost/nginx/zz_arcway_loader.conf
-BAOTA_STREAM_LOADER=/www/server/panel/vhost/nginx/tcp/zz_arcway_loader.conf
+BAOTA_HTTP_LOADER=/www/server/panel/vhost/nginx/zz_relaydock_loader.conf
+BAOTA_LEGACY_HTTP_LOADER=/www/server/panel/vhost/nginx/zz_arcway_loader.conf
+BAOTA_STREAM_LOADER=/www/server/panel/vhost/nginx/tcp/zz_relaydock_loader.conf
+BAOTA_LEGACY_STREAM_LOADER=/www/server/panel/vhost/nginx/tcp/zz_arcway_loader.conf
 ARCWAY_LOADER_MARKER='# Managed by Arcway. BaoTa loads this file inside the matching Nginx context.'
 BAOTA_NGINX_WAS_RUNNING=0
 
@@ -287,6 +289,8 @@ restore_baota_bridge() {
     BAOTA_RESTORE_OK=1
     restore_arcway_loader "$BAOTA_HTTP_LOADER" http || BAOTA_RESTORE_OK=0
     restore_arcway_loader "$BAOTA_STREAM_LOADER" stream || BAOTA_RESTORE_OK=0
+    restore_arcway_loader "$BAOTA_LEGACY_HTTP_LOADER" legacy-http || BAOTA_RESTORE_OK=0
+    restore_arcway_loader "$BAOTA_LEGACY_STREAM_LOADER" legacy-stream || BAOTA_RESTORE_OK=0
     if [ "$BAOTA_RESTORE_OK" = "1" ]; then
         validate_baota_nginx || BAOTA_RESTORE_OK=0
     fi
@@ -309,7 +313,7 @@ fail_baota_bridge_cleanup() {
 
 cleanup_baota_bridge() {
     BAOTA_LOADER_PRESENT=0
-    for BAOTA_LOADER_PATH in "$BAOTA_HTTP_LOADER" "$BAOTA_STREAM_LOADER"; do
+    for BAOTA_LOADER_PATH in "$BAOTA_HTTP_LOADER" "$BAOTA_STREAM_LOADER" "$BAOTA_LEGACY_HTTP_LOADER" "$BAOTA_LEGACY_STREAM_LOADER"; do
         if [ -e "$BAOTA_LOADER_PATH" ] || [ -L "$BAOTA_LOADER_PATH" ]; then
             BAOTA_LOADER_PRESENT=1
         fi
@@ -324,6 +328,8 @@ cleanup_baota_bridge() {
     chmod 0700 "$NGINX_STATE_DIR" || return 1
     backup_arcway_loader "$BAOTA_HTTP_LOADER" http || return 1
     backup_arcway_loader "$BAOTA_STREAM_LOADER" stream || return 1
+    backup_arcway_loader "$BAOTA_LEGACY_HTTP_LOADER" legacy-http || return 1
+    backup_arcway_loader "$BAOTA_LEGACY_STREAM_LOADER" legacy-stream || return 1
 
     if ! validate_baota_nginx; then
         echo "ERROR: BaoTa Nginx configuration was invalid before Arcway loader cleanup" >&2
@@ -333,7 +339,7 @@ cleanup_baota_bridge() {
         BAOTA_NGINX_WAS_RUNNING=1
     fi
 
-    if ! rm -f "$BAOTA_HTTP_LOADER" "$BAOTA_STREAM_LOADER"; then
+    if ! rm -f "$BAOTA_HTTP_LOADER" "$BAOTA_STREAM_LOADER" "$BAOTA_LEGACY_HTTP_LOADER" "$BAOTA_LEGACY_STREAM_LOADER"; then
         fail_baota_bridge_cleanup "could not remove the Arcway BaoTa Nginx loaders"
         return 1
     fi
@@ -386,19 +392,28 @@ for_each_local_recovery_path() {
     "$RECOVERY_ACTION" /usr/local/bin/relaydock-agent relaydock-agent || return 1
     "$RECOVERY_ACTION" /usr/local/bin/.relaydock-agent.new relaydock-agent-new || return 1
     "$RECOVERY_ACTION" /usr/local/bin/arcway-expiry-guard expiry-guard || return 1
+    "$RECOVERY_ACTION" /usr/local/bin/relaydock-expiry-guard expiry-guard-relaydock || return 1
     "$RECOVERY_ACTION" /usr/local/bin/.arcway-expiry-guard.new expiry-guard-new || return 1
+    "$RECOVERY_ACTION" /usr/local/bin/.relaydock-expiry-guard.new expiry-guard-new-relaydock || return 1
     "$RECOVERY_ACTION" /etc/relaydock-agent/config.yaml agent-config || return 1
     "$RECOVERY_ACTION" /etc/relaydock-agent/.relaydock-inbound-mutation-fences.json agent-inbound-state || return 1
     "$RECOVERY_ACTION" /etc/arcway-expiry-guard.env expiry-guard-env || return 1
+    "$RECOVERY_ACTION" /etc/relaydock-expiry-guard.env expiry-guard-env-relaydock || return 1
     "$RECOVERY_ACTION" /etc/arcway-port-firewall.env firewall-env || return 1
+    "$RECOVERY_ACTION" /etc/relaydock-port-firewall.env firewall-env-relaydock || return 1
     "$RECOVERY_ACTION" /usr/local/sbin/arcway-agent-firewall firewall-helper || return 1
+    "$RECOVERY_ACTION" /usr/local/sbin/relaydock-agent-firewall firewall-helper-relaydock || return 1
     "$RECOVERY_ACTION" /usr/local/sbin/arcway-nginx-bridge nginx-helper || return 1
+    "$RECOVERY_ACTION" /usr/local/sbin/relaydock-nginx-bridge nginx-helper-relaydock || return 1
     "$RECOVERY_ACTION" /etc/systemd/system/relaydock-agent.service systemd-agent || return 1
     "$RECOVERY_ACTION" /etc/systemd/system/arcway-expiry-guard.service systemd-guard || return 1
+    "$RECOVERY_ACTION" /etc/systemd/system/relaydock-expiry-guard.service systemd-guard-relaydock || return 1
     "$RECOVERY_ACTION" /etc/init.d/relaydock-agent openrc-agent || return 1
     "$RECOVERY_ACTION" /etc/init.d/arcway-expiry-guard openrc-guard || return 1
+    "$RECOVERY_ACTION" /etc/init.d/relaydock-expiry-guard openrc-guard-relaydock || return 1
     "$RECOVERY_ACTION" /usr/local/bin/relaydock-agent-supervisor.sh supervisor-agent || return 1
     "$RECOVERY_ACTION" /usr/local/bin/arcway-expiry-guard-supervisor.sh supervisor-guard || return 1
+    "$RECOVERY_ACTION" /usr/local/bin/relaydock-expiry-guard-supervisor.sh supervisor-guard-relaydock || return 1
     "$RECOVERY_ACTION" /etc/rc.local rc-local || return 1
 }
 
@@ -421,6 +436,10 @@ restart_recovered_agent() {
             systemctl enable arcway-expiry-guard.service >/dev/null 2>&1 || return 1
             systemctl restart arcway-expiry-guard.service >/dev/null 2>&1 || return 1
         fi
+        if [ -f "$LOCAL_RECOVERY_DIR/systemd-guard-relaydock.present" ]; then
+            systemctl enable relaydock-expiry-guard.service >/dev/null 2>&1 || return 1
+            systemctl restart relaydock-expiry-guard.service >/dev/null 2>&1 || return 1
+        fi
     elif command -v rc-service >/dev/null 2>&1; then
         if [ -f "$LOCAL_RECOVERY_DIR/openrc-agent.present" ]; then
             command -v rc-update >/dev/null 2>&1 && rc-update add relaydock-agent default >/dev/null 2>&1 || true
@@ -430,10 +449,17 @@ restart_recovered_agent() {
             command -v rc-update >/dev/null 2>&1 && rc-update add arcway-expiry-guard default >/dev/null 2>&1 || true
             rc-service arcway-expiry-guard restart >/dev/null 2>&1 || return 1
         fi
+        if [ -f "$LOCAL_RECOVERY_DIR/openrc-guard-relaydock.present" ]; then
+            command -v rc-update >/dev/null 2>&1 && rc-update add relaydock-expiry-guard default >/dev/null 2>&1 || true
+            rc-service relaydock-expiry-guard restart >/dev/null 2>&1 || return 1
+        fi
     elif [ -x /usr/local/bin/relaydock-agent-supervisor.sh ]; then
         nohup /usr/local/bin/relaydock-agent-supervisor.sh >/dev/null 2>&1 &
         if [ -x /usr/local/bin/arcway-expiry-guard-supervisor.sh ]; then
             nohup /usr/local/bin/arcway-expiry-guard-supervisor.sh >/dev/null 2>&1 &
+        fi
+        if [ -x /usr/local/bin/relaydock-expiry-guard-supervisor.sh ]; then
+            nohup /usr/local/bin/relaydock-expiry-guard-supervisor.sh >/dev/null 2>&1 &
         fi
     else
         return 1
@@ -490,17 +516,19 @@ fi
 AGENT_PORT=""
 GUARD_PORT=""
 PANEL_IPS=""
-if [ -r /etc/arcway-port-firewall.env ]; then
-    AGENT_PORT=$(sed -n 's/^ARCWAY_AGENT_PORT=//p' /etc/arcway-port-firewall.env | head -n 1)
-    GUARD_PORT=$(sed -n 's/^ARCWAY_GUARD_PORT=//p' /etc/arcway-port-firewall.env | head -n 1)
-    PANEL_IPS=$(sed -n "s/^ARCWAY_PANEL_IPS='\(.*\)'$/\1/p" /etc/arcway-port-firewall.env | head -n 1)
-fi
+for PORT_ENV_CANDIDATE in /etc/relaydock-port-firewall.env /etc/arcway-port-firewall.env; do
+    [ -r "$PORT_ENV_CANDIDATE" ] || continue
+    AGENT_PORT=$(sed -n 's/^\(ARCWAY\|RELAYDOCK\)_AGENT_PORT=//p' "$PORT_ENV_CANDIDATE" | head -n 1)
+    GUARD_PORT=$(sed -n 's/^\(ARCWAY\|RELAYDOCK\)_GUARD_PORT=//p' "$PORT_ENV_CANDIDATE" | head -n 1)
+    PANEL_IPS=$(sed -n "s/^\(ARCWAY\|RELAYDOCK\)_PANEL_IPS='\(.*\)'$/\2/p" "$PORT_ENV_CANDIDATE" | head -n 1)
+    [ -n "$AGENT_PORT" ] && break
+done
 
 cleanup_rc_local() {
     [ -f /etc/rc.local ] || return 0
     RC_TEMP=$(mktemp "$RUNTIME_DIR/arcway-rc-local.XXXXXX") || return 1
     if ! awk '
-        /arcway-agent-firewall|arcway-nginx-bridge|relaydock-agent-supervisor[.]sh|arcway-expiry-guard-supervisor[.]sh/ { next }
+        /(arcway|relaydock)-agent-firewall|(arcway|relaydock)-nginx-bridge|relaydock-agent-supervisor[.]sh|(arcway|relaydock)-expiry-guard-supervisor[.]sh/ { next }
         { print }
     ' /etc/rc.local > "$RC_TEMP"; then
         return 1
@@ -529,13 +557,16 @@ if [ -e /etc/relaydock-agent/warp.json ] || [ -L /etc/relaydock-agent/warp.json 
 fi
 
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl disable arcway-expiry-guard.service relaydock-agent.service >/dev/null 2>&1 || true
+    systemctl disable arcway-expiry-guard.service relaydock-expiry-guard.service relaydock-agent.service >/dev/null 2>&1 || true
     systemctl stop arcway-expiry-guard.service >/dev/null 2>&1 || true
+    systemctl stop relaydock-expiry-guard.service >/dev/null 2>&1 || true
     systemctl stop relaydock-agent.service >/dev/null 2>&1 || true
 elif command -v rc-service >/dev/null 2>&1; then
     command -v rc-update >/dev/null 2>&1 && rc-update del arcway-expiry-guard default >/dev/null 2>&1 || true
+    command -v rc-update >/dev/null 2>&1 && rc-update del relaydock-expiry-guard default >/dev/null 2>&1 || true
     command -v rc-update >/dev/null 2>&1 && rc-update del relaydock-agent default >/dev/null 2>&1 || true
     rc-service arcway-expiry-guard stop >/dev/null 2>&1 || true
+    rc-service relaydock-expiry-guard stop >/dev/null 2>&1 || true
     rc-service relaydock-agent stop >/dev/null 2>&1 || true
 fi
 
@@ -559,9 +590,9 @@ stop_owned_process() {
 }
 
 PROCESS_STOP_FAILED=0
-stop_owned_process '/usr/local/bin/arcway-expiry-guard-supervisor[.]sh' || PROCESS_STOP_FAILED=1
+stop_owned_process '/usr/local/bin/(arcway|relaydock)-expiry-guard-supervisor[.]sh' || PROCESS_STOP_FAILED=1
 stop_owned_process '/usr/local/bin/relaydock-agent-supervisor[.]sh' || PROCESS_STOP_FAILED=1
-stop_owned_process '^/usr/local/bin/arcway-expiry-guard([[:space:]]|$)' || PROCESS_STOP_FAILED=1
+stop_owned_process '^/usr/local/bin/(arcway|relaydock)-expiry-guard([[:space:]]|$)' || PROCESS_STOP_FAILED=1
 stop_owned_process '^/usr/local/bin/relaydock-agent([[:space:]]|$)' || PROCESS_STOP_FAILED=1
 if [ "$PROCESS_STOP_FAILED" -ne 0 ]; then
     FINAL_ERROR="Arcway process did not stop"
@@ -572,17 +603,18 @@ fi
 cleanup_owned_filter_chain() {
     FILTER_TOOL="$1"
     FILTER_CHAIN="$2"
+    FILTER_COMMENT="$3"
     command -v "$FILTER_TOOL" >/dev/null 2>&1 || return 0
     "$FILTER_TOOL" -w 5 -t filter -S "$FILTER_CHAIN" >/dev/null 2>&1 || return 0
-    if "$FILTER_TOOL" -w 5 -t filter -S "$FILTER_CHAIN" | awk '
-        $1 == "-A" && index($0, "--comment arcway-managed") == 0 { foreign=1 }
+    if "$FILTER_TOOL" -w 5 -t filter -S "$FILTER_CHAIN" | awk -v FILTER_COMMENT="$FILTER_COMMENT" '
+        $1 == "-A" && index($0, "--comment " FILTER_COMMENT) == 0 { foreign=1 }
         END { exit foreign ? 0 : 1 }
     '; then
         log_cleanup "retained non-Arcway rules in $FILTER_TOOL $FILTER_CHAIN"
         return 0
     fi
-    while "$FILTER_TOOL" -w 5 -t filter -C INPUT -m comment --comment arcway-managed -j "$FILTER_CHAIN" >/dev/null 2>&1; do
-        "$FILTER_TOOL" -w 5 -t filter -D INPUT -m comment --comment arcway-managed -j "$FILTER_CHAIN" >/dev/null 2>&1 || break
+    while "$FILTER_TOOL" -w 5 -t filter -C INPUT -m comment --comment "$FILTER_COMMENT" -j "$FILTER_CHAIN" >/dev/null 2>&1; do
+        "$FILTER_TOOL" -w 5 -t filter -D INPUT -m comment --comment "$FILTER_COMMENT" -j "$FILTER_CHAIN" >/dev/null 2>&1 || break
     done
     while "$FILTER_TOOL" -w 5 -t filter -C INPUT -j "$FILTER_CHAIN" >/dev/null 2>&1; do
         "$FILTER_TOOL" -w 5 -t filter -D INPUT -j "$FILTER_CHAIN" >/dev/null 2>&1 || break
@@ -602,11 +634,14 @@ cleanup_legacy_filter_chain() {
     "$FILTER_TOOL" -w 5 -t filter -X ARCWAY_PORTS >/dev/null 2>&1 || true
 }
 
-if command -v nft >/dev/null 2>&1 && nft list table inet arcway >/dev/null 2>&1; then
-    nft delete table inet arcway >/dev/null 2>&1 || log_cleanup "could not remove nft table inet arcway"
-fi
+for NFT_TABLE in arcway relaydock; do
+    if command -v nft >/dev/null 2>&1 && nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+        nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || log_cleanup "could not remove nft table inet $NFT_TABLE"
+    fi
+done
 for FILTER_TOOL in iptables ip6tables; do
-    cleanup_owned_filter_chain "$FILTER_TOOL" ARCWAY_PANEL_IN
+    cleanup_owned_filter_chain "$FILTER_TOOL" ARCWAY_PANEL_IN arcway-managed
+    cleanup_owned_filter_chain "$FILTER_TOOL" RELAYDOCK_PANEL_IN relaydock-managed
     cleanup_legacy_filter_chain "$FILTER_TOOL"
 done
 
@@ -614,7 +649,7 @@ done
 # the old root-owned environment file identifies both source and port.
 if command -v ufw >/dev/null 2>&1; then
     UFW_RULE_NUMBERS=$(LC_ALL=C ufw status numbered 2>/dev/null | awk '
-        /arcway-managed/ && match($0, /^\[[[:space:]]*[0-9]+\]/) {
+        /(arcway|relaydock)-managed/ && match($0, /^\[[[:space:]]*[0-9]+\]/) {
             number=substr($0, RSTART, RLENGTH)
             gsub(/[^0-9]/, "", number)
             print number
@@ -634,47 +669,55 @@ fi
 verify_precommit_cleanup() {
     PRECOMMIT_VERIFY_FAILED=0
     for PROCESS_PATTERN in \
-        '/usr/local/bin/arcway-expiry-guard-supervisor[.]sh' \
+        '/usr/local/bin/(arcway|relaydock)-expiry-guard-supervisor[.]sh' \
         '/usr/local/bin/relaydock-agent-supervisor[.]sh' \
-        '^/usr/local/bin/arcway-expiry-guard([[:space:]]|$)' \
+        '^/usr/local/bin/(arcway|relaydock)-expiry-guard([[:space:]]|$)' \
         '^/usr/local/bin/relaydock-agent([[:space:]]|$)'; do
         pgrep -f "$PROCESS_PATTERN" >/dev/null 2>&1 && PRECOMMIT_VERIFY_FAILED=1
     done
 
     if [ -d /run/systemd/system ]; then
         systemctl is-active --quiet relaydock-agent.service >/dev/null 2>&1 && PRECOMMIT_VERIFY_FAILED=1
-        systemctl is-active --quiet arcway-expiry-guard.service >/dev/null 2>&1 && PRECOMMIT_VERIFY_FAILED=1
+        systemctl is-active --quiet arcway-expiry-guard.service || systemctl is-active --quiet relaydock-expiry-guard.service >/dev/null 2>&1 && PRECOMMIT_VERIFY_FAILED=1
         systemctl is-enabled --quiet relaydock-agent.service >/dev/null 2>&1 && PRECOMMIT_VERIFY_FAILED=1
-        systemctl is-enabled --quiet arcway-expiry-guard.service >/dev/null 2>&1 && PRECOMMIT_VERIFY_FAILED=1
+        systemctl is-enabled --quiet arcway-expiry-guard.service || systemctl is-enabled --quiet relaydock-expiry-guard.service >/dev/null 2>&1 && PRECOMMIT_VERIFY_FAILED=1
     fi
     for BOOT_LINK in \
         /etc/systemd/system/*target.wants/relaydock-agent.service \
         /etc/systemd/system/*target.wants/arcway-expiry-guard.service \
+        /etc/systemd/system/*target.wants/relaydock-expiry-guard.service \
         /etc/runlevels/*/relaydock-agent \
-        /etc/runlevels/*/arcway-expiry-guard; do
+        /etc/runlevels/*/arcway-expiry-guard \
+        /etc/runlevels/*/relaydock-expiry-guard; do
         [ ! -e "$BOOT_LINK" ] && [ ! -L "$BOOT_LINK" ] || PRECOMMIT_VERIFY_FAILED=1
     done
     if [ -f /etc/rc.local ] && grep -Eq \
-        'arcway-agent-firewall|arcway-nginx-bridge|relaydock-agent-supervisor[.]sh|arcway-expiry-guard-supervisor[.]sh' \
+        '(arcway|relaydock)-agent-firewall|(arcway|relaydock)-nginx-bridge|relaydock-agent-supervisor[.]sh|(arcway|relaydock)-expiry-guard-supervisor[.]sh' \
         /etc/rc.local; then
         PRECOMMIT_VERIFY_FAILED=1
     fi
 
-    if command -v nft >/dev/null 2>&1 && nft list table inet arcway >/dev/null 2>&1; then
+    if command -v nft >/dev/null 2>&1 && { nft list table inet arcway >/dev/null 2>&1 || nft list table inet relaydock >/dev/null 2>&1; }; then
         PRECOMMIT_VERIFY_FAILED=1
     fi
     for FILTER_TOOL in iptables ip6tables; do
         command -v "$FILTER_TOOL" >/dev/null 2>&1 || continue
         "$FILTER_TOOL" -w 5 -t filter -S ARCWAY_PANEL_IN 2>/dev/null | grep -q 'arcway-managed' && PRECOMMIT_VERIFY_FAILED=1
         "$FILTER_TOOL" -w 5 -t filter -C INPUT -j ARCWAY_PANEL_IN >/dev/null 2>&1 && PRECOMMIT_VERIFY_FAILED=1
+        "$FILTER_TOOL" -w 5 -t filter -S RELAYDOCK_PANEL_IN 2>/dev/null | grep -q 'relaydock-managed' && PRECOMMIT_VERIFY_FAILED=1
+        "$FILTER_TOOL" -w 5 -t filter -C INPUT -j RELAYDOCK_PANEL_IN >/dev/null 2>&1 && PRECOMMIT_VERIFY_FAILED=1
         "$FILTER_TOOL" -w 5 -t filter -S ARCWAY_PORTS >/dev/null 2>&1 && PRECOMMIT_VERIFY_FAILED=1
         "$FILTER_TOOL" -w 5 -t filter -C INPUT -j ARCWAY_PORTS >/dev/null 2>&1 && PRECOMMIT_VERIFY_FAILED=1
     done
-    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q 'arcway-managed'; then
+    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -Eq '(arcway|relaydock)-managed'; then
         PRECOMMIT_VERIFY_FAILED=1
     fi
 
     [ ! -e /etc/relaydock-agent/warp.json ] && [ ! -L /etc/relaydock-agent/warp.json ] || PRECOMMIT_VERIFY_FAILED=1
+    [ ! -e /www/server/panel/vhost/nginx/zz_relaydock_loader.conf ] && \
+        [ ! -L /www/server/panel/vhost/nginx/zz_relaydock_loader.conf ] || PRECOMMIT_VERIFY_FAILED=1
+    [ ! -e /www/server/panel/vhost/nginx/tcp/zz_relaydock_loader.conf ] && \
+        [ ! -L /www/server/panel/vhost/nginx/tcp/zz_relaydock_loader.conf ] || PRECOMMIT_VERIFY_FAILED=1
     [ ! -e /www/server/panel/vhost/nginx/zz_arcway_loader.conf ] && \
         [ ! -L /www/server/panel/vhost/nginx/zz_arcway_loader.conf ] || PRECOMMIT_VERIFY_FAILED=1
     [ ! -e /www/server/panel/vhost/nginx/tcp/zz_arcway_loader.conf ] && \
@@ -692,31 +735,41 @@ if ! rm -f \
     /usr/local/bin/relaydock-agent \
     /usr/local/bin/.relaydock-agent.new \
     /usr/local/bin/arcway-expiry-guard \
+    /usr/local/bin/relaydock-expiry-guard \
     /usr/local/bin/.arcway-expiry-guard.new \
+    /usr/local/bin/.relaydock-expiry-guard.new \
     /etc/relaydock-agent/config.yaml \
     /etc/relaydock-agent/.relaydock-inbound-mutation-fences.json \
     /etc/arcway-expiry-guard.env \
+    /etc/relaydock-expiry-guard.env \
     /etc/arcway-port-firewall.env \
+    /etc/relaydock-port-firewall.env \
     /usr/local/sbin/arcway-agent-firewall \
+    /usr/local/sbin/relaydock-agent-firewall \
     /usr/local/sbin/arcway-nginx-bridge \
+    /usr/local/sbin/relaydock-nginx-bridge \
     /etc/systemd/system/relaydock-agent.service \
     /etc/systemd/system/arcway-expiry-guard.service \
+    /etc/systemd/system/relaydock-expiry-guard.service \
     /etc/init.d/relaydock-agent \
     /etc/init.d/arcway-expiry-guard \
+    /etc/init.d/relaydock-expiry-guard \
     /usr/local/bin/relaydock-agent-supervisor.sh \
-    /usr/local/bin/arcway-expiry-guard-supervisor.sh; then
+    /usr/local/bin/arcway-expiry-guard-supervisor.sh \
+    /usr/local/bin/relaydock-expiry-guard-supervisor.sh; then
     FINAL_ERROR="could not remove one or more Agent files"
     log_cleanup "$FINAL_ERROR"
     exit 1
 fi
 if ! rm -f /etc/systemd/system/*target.wants/relaydock-agent.service \
     /etc/systemd/system/*target.wants/arcway-expiry-guard.service \
-    /etc/runlevels/*/relaydock-agent /etc/runlevels/*/arcway-expiry-guard; then
+        /etc/systemd/system/*target.wants/relaydock-expiry-guard.service \
+    /etc/runlevels/*/relaydock-agent /etc/runlevels/*/arcway-expiry-guard /etc/runlevels/*/relaydock-expiry-guard; then
     FINAL_ERROR="could not remove Agent boot links"
     log_cleanup "$FINAL_ERROR"
     exit 1
 fi
-if ! rm -rf /var/lib/relaydock-agent /var/lib/arcway-expiry-guard /var/log/relaydock-agent; then
+if ! rm -rf /var/lib/relaydock-agent /var/lib/arcway-expiry-guard /var/lib/relaydock-expiry-guard /var/log/relaydock-agent; then
     FINAL_ERROR="could not remove Agent state directories"
     log_cleanup "$FINAL_ERROR"
     exit 1
@@ -728,7 +781,7 @@ rm -rf "$RUNTIME_DIR"/arcway-agent-firewall.* "$RUNTIME_DIR"/arcway-nginx-bridge
 
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl reset-failed relaydock-agent.service arcway-expiry-guard.service >/dev/null 2>&1 || true
+    systemctl reset-failed relaydock-agent.service arcway-expiry-guard.service relaydock-expiry-guard.service >/dev/null 2>&1 || true
 fi
 
 verify_removed_path() {
@@ -738,43 +791,47 @@ verify_removed_path() {
 verify_cleanup() {
     VERIFY_FAILED=0
     for PROCESS_PATTERN in \
-        '/usr/local/bin/arcway-expiry-guard-supervisor[.]sh' \
+        '/usr/local/bin/(arcway|relaydock)-expiry-guard-supervisor[.]sh' \
         '/usr/local/bin/relaydock-agent-supervisor[.]sh' \
-        '^/usr/local/bin/arcway-expiry-guard([[:space:]]|$)' \
+        '^/usr/local/bin/(arcway|relaydock)-expiry-guard([[:space:]]|$)' \
         '^/usr/local/bin/relaydock-agent([[:space:]]|$)'; do
         pgrep -f "$PROCESS_PATTERN" >/dev/null 2>&1 && VERIFY_FAILED=1
     done
 
     if [ -d /run/systemd/system ]; then
         systemctl is-active --quiet relaydock-agent.service >/dev/null 2>&1 && VERIFY_FAILED=1
-        systemctl is-active --quiet arcway-expiry-guard.service >/dev/null 2>&1 && VERIFY_FAILED=1
+        systemctl is-active --quiet arcway-expiry-guard.service || systemctl is-active --quiet relaydock-expiry-guard.service >/dev/null 2>&1 && VERIFY_FAILED=1
         systemctl is-enabled --quiet relaydock-agent.service >/dev/null 2>&1 && VERIFY_FAILED=1
-        systemctl is-enabled --quiet arcway-expiry-guard.service >/dev/null 2>&1 && VERIFY_FAILED=1
+        systemctl is-enabled --quiet arcway-expiry-guard.service || systemctl is-enabled --quiet relaydock-expiry-guard.service >/dev/null 2>&1 && VERIFY_FAILED=1
     fi
     for BOOT_LINK in \
         /etc/systemd/system/*target.wants/relaydock-agent.service \
         /etc/systemd/system/*target.wants/arcway-expiry-guard.service \
+        /etc/systemd/system/*target.wants/relaydock-expiry-guard.service \
         /etc/runlevels/*/relaydock-agent \
-        /etc/runlevels/*/arcway-expiry-guard; do
+        /etc/runlevels/*/arcway-expiry-guard \
+        /etc/runlevels/*/relaydock-expiry-guard; do
         verify_removed_path "$BOOT_LINK" || VERIFY_FAILED=1
     done
     if [ -f /etc/rc.local ] && grep -Eq \
-        'arcway-agent-firewall|arcway-nginx-bridge|relaydock-agent-supervisor[.]sh|arcway-expiry-guard-supervisor[.]sh' \
+        '(arcway|relaydock)-agent-firewall|(arcway|relaydock)-nginx-bridge|relaydock-agent-supervisor[.]sh|(arcway|relaydock)-expiry-guard-supervisor[.]sh' \
         /etc/rc.local; then
         VERIFY_FAILED=1
     fi
 
-    if command -v nft >/dev/null 2>&1 && nft list table inet arcway >/dev/null 2>&1; then
+    if command -v nft >/dev/null 2>&1 && { nft list table inet arcway >/dev/null 2>&1 || nft list table inet relaydock >/dev/null 2>&1; }; then
         VERIFY_FAILED=1
     fi
     for FILTER_TOOL in iptables ip6tables; do
         command -v "$FILTER_TOOL" >/dev/null 2>&1 || continue
         "$FILTER_TOOL" -w 5 -t filter -S ARCWAY_PANEL_IN 2>/dev/null | grep -q 'arcway-managed' && VERIFY_FAILED=1
         "$FILTER_TOOL" -w 5 -t filter -C INPUT -j ARCWAY_PANEL_IN >/dev/null 2>&1 && VERIFY_FAILED=1
+        "$FILTER_TOOL" -w 5 -t filter -S RELAYDOCK_PANEL_IN 2>/dev/null | grep -q 'relaydock-managed' && VERIFY_FAILED=1
+        "$FILTER_TOOL" -w 5 -t filter -C INPUT -j RELAYDOCK_PANEL_IN >/dev/null 2>&1 && VERIFY_FAILED=1
         "$FILTER_TOOL" -w 5 -t filter -S ARCWAY_PORTS >/dev/null 2>&1 && VERIFY_FAILED=1
         "$FILTER_TOOL" -w 5 -t filter -C INPUT -j ARCWAY_PORTS >/dev/null 2>&1 && VERIFY_FAILED=1
     done
-    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q 'arcway-managed'; then
+    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -Eq '(arcway|relaydock)-managed'; then
         VERIFY_FAILED=1
     fi
 
@@ -799,6 +856,8 @@ verify_cleanup() {
         /etc/init.d/arcway-expiry-guard \
         /usr/local/bin/relaydock-agent-supervisor.sh \
         /usr/local/bin/arcway-expiry-guard-supervisor.sh \
+        /www/server/panel/vhost/nginx/zz_relaydock_loader.conf \
+        /www/server/panel/vhost/nginx/tcp/zz_relaydock_loader.conf \
         /www/server/panel/vhost/nginx/zz_arcway_loader.conf \
         /www/server/panel/vhost/nginx/tcp/zz_arcway_loader.conf \
         /var/lib/relaydock-agent \

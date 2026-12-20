@@ -16,8 +16,10 @@ import (
 )
 
 const (
-	arcwayFirewallHelperPath      = "/usr/local/sbin/arcway-agent-firewall"
-	arcwayFirewallEnvironmentPath = "/etc/arcway-port-firewall.env"
+	arcwayFirewallHelperPath      = "/usr/local/sbin/relaydock-agent-firewall"
+	arcwayFirewallEnvironmentPath = "/etc/relaydock-port-firewall.env"
+	legacyFirewallHelperPath      = "/usr/local/sbin/arcway-agent-firewall"
+	legacyFirewallEnvironmentPath = "/etc/arcway-port-firewall.env"
 )
 
 type configFileSnapshot struct {
@@ -101,29 +103,35 @@ func writeFileAtomicDurable(path string, content []byte, mode os.FileMode) (retu
 }
 
 func syncArcwayInboundFirewall(ctx context.Context) error {
-	return syncArcwayInboundFirewallPaths(ctx, arcwayFirewallHelperPath, arcwayFirewallEnvironmentPath)
+	helperPath, environmentPath := arcwayFirewallHelperPath, arcwayFirewallEnvironmentPath
+	if _, err := os.Stat(helperPath); errors.Is(err, os.ErrNotExist) {
+		if _, legacyErr := os.Stat(legacyFirewallHelperPath); legacyErr == nil {
+			helperPath, environmentPath = legacyFirewallHelperPath, legacyFirewallEnvironmentPath
+		}
+	}
+	return syncArcwayInboundFirewallPaths(ctx, helperPath, environmentPath)
 }
 
 func syncArcwayInboundFirewallPaths(ctx context.Context, helperPath, environmentPath string) error {
 	info, err := os.Stat(helperPath)
 	if errors.Is(err, os.ErrNotExist) {
 		if _, envErr := os.Stat(environmentPath); envErr == nil {
-			return fmt.Errorf("Arcway firewall helper is missing; rerun the node installation")
+			return fmt.Errorf("RelayDock firewall helper is missing; rerun the node installation")
 		}
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("inspect Arcway firewall helper: %w", err)
+		return fmt.Errorf("inspect RelayDock firewall helper: %w", err)
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		return fmt.Errorf("Arcway firewall helper is not executable")
+		return fmt.Errorf("RelayDock firewall helper is not executable")
 	}
 	helper, err := os.ReadFile(helperPath)
 	if err != nil {
-		return fmt.Errorf("read Arcway firewall helper: %w", err)
+		return fmt.Errorf("read RelayDock firewall helper: %w", err)
 	}
-	if !bytes.Contains(helper, []byte("PUBLIC_RULES_RAW=")) || !bytes.Contains(helper, []byte("-arcway-firewall-rules=")) {
-		return fmt.Errorf("Arcway firewall helper is outdated; rerun the node installation before changing inbounds")
+	if !bytes.Contains(helper, []byte("PUBLIC_RULES_RAW=")) || (!bytes.Contains(helper, []byte("-relaydock-firewall-rules=")) && !bytes.Contains(helper, []byte("-arcway-firewall-rules="))) {
+		return fmt.Errorf("RelayDock firewall helper is outdated; rerun the node installation before changing inbounds")
 	}
 	command := exec.CommandContext(ctx, helperPath)
 	output, err := command.CombinedOutput()
@@ -132,7 +140,7 @@ func syncArcwayInboundFirewallPaths(ctx context.Context, helperPath, environment
 		if message == "" {
 			message = err.Error()
 		}
-		return fmt.Errorf("reconcile Arcway inbound firewall: %s", message)
+		return fmt.Errorf("reconcile RelayDock inbound firewall: %s", message)
 	}
 	return nil
 }

@@ -226,7 +226,10 @@ func main() {
 
 	configPath := flag.String("config", "", "Path to config file")
 	configPathShort := flag.String("c", "", "Path to config file (shorthand)")
-	firewallRulesPath := flag.String("arcway-firewall-rules", "", "Print public Xray inbound firewall rules and exit")
+	var firewallRulesPathValue string
+	flag.StringVar(&firewallRulesPathValue, "relaydock-firewall-rules", "", "Print public Xray inbound firewall rules and exit")
+	flag.StringVar(&firewallRulesPathValue, "arcway-firewall-rules", "", "Print public Xray inbound firewall rules and exit (legacy name)")
+	firewallRulesPath := &firewallRulesPathValue
 	portable := flag.Bool("portable", runtime.GOOS == "windows", "Use outbound encrypted WebSocket management and keep Xray state beside the configuration")
 	readyFile := flag.String("ready-file", "", "Write an empty file after the first authenticated connection in portable mode")
 	flag.Parse()
