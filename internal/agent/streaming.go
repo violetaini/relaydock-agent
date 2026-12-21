@@ -41,6 +41,7 @@ const (
 var (
 	streamingURLs = struct {
 		netflixFull   string
+		netflixFull2  string
 		netflixOrig   string
 		netflixLogin  string
 		disneyGraphQL string
@@ -53,10 +54,13 @@ var (
 		hbomaxHome    string
 		primeVideo    string
 		appleTVAPI    string
+		appleApps     string
 		appleGeo      string
+		appleMusic    string
 		bilibiliZone  string
 	}{
 		netflixFull:   "https://www.netflix.com/title/70143836",
+		netflixFull2:  "https://www.netflix.com/title/81280792",
 		netflixOrig:   "https://www.netflix.com/title/80018499",
 		netflixLogin:  "https://www.netflix.com/login",
 		disneyGraphQL: "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql",
@@ -69,7 +73,9 @@ var (
 		hbomaxHome:    "https://www.hbomax.com/",
 		primeVideo:    "https://www.primevideo.com/",
 		appleTVAPI:    "https://tv.apple.com/api/uts/v3/shelves/uts.col.UpNext?caller=web&locale=en-US&pfm=web&sf=143441&utscf=OjAAAAEAAAAAAA~&utsk=0&v=68",
+		appleApps:     "https://apps.apple.com/",
 		appleGeo:      "https://gspe1-ssl.ls.apple.com/pep/gcc",
+		appleMusic:    "https://music.apple.com/",
 		bilibiliZone:  "https://api.bilibili.com/x/web-interface/zone",
 	}
 )
@@ -188,7 +194,8 @@ func streamDo(client *http.Client, method, rawURL, contentType string, payload [
 	if loc == "" {
 		loc = lastLocation
 	}
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	// Netflix title pages are ~1 MB; allow up to 2 MB so soft-404 markers are never truncated.
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	return &streamResponse{
 		status:   resp.StatusCode,
 		location: loc,
@@ -217,6 +224,7 @@ var (
 	rePrimeTerritory   = regexp.MustCompile(`"currentTerritory"\s*:\s*"([A-Z]{2})"`)
 	rePrimeURLRegion   = regexp.MustCompile(`primevideo\.com/(?:storefront/)?([a-z]{2})(?:[-/]|$)`)
 	reBilibiliCountry  = regexp.MustCompile(`"country"\s*:\s*"([^"]+)"`)
+	reAppleMusicRegion = regexp.MustCompile(`(?:music\.apple\.com|^)/([a-z]{2})(?:/|$)`)
 	reCDNNode          = regexp.MustCompile(`=> ([a-z0-9-]+)`)
 )
 
@@ -242,10 +250,35 @@ func netflixPageUnavailable(resp *streamResponse) bool {
 	if resp == nil {
 		return true
 	}
-	if resp.status == http.StatusNotFound || resp.status == http.StatusGone {
+	if resp.status == http.StatusNotFound || resp.status == http.StatusGone || resp.status == http.StatusForbidden {
 		return true
 	}
-	return strings.Contains(resp.body, "page-404") || strings.Contains(resp.body, "not available in your country")
+	lowerURL := strings.ToLower(resp.urlHint())
+	if strings.Contains(lowerURL, "/notfound") || strings.Contains(lowerURL, "/error") {
+		return true
+	}
+	lowerBody := strings.ToLower(resp.body)
+	return strings.Contains(lowerBody, "page-404") ||
+		strings.Contains(lowerBody, "nses-404") ||
+		strings.Contains(lowerBody, "not available in your country") ||
+		strings.Contains(lowerBody, "currently isn't available") ||
+		strings.Contains(lowerBody, "oh no!")
+}
+
+func netflixTitleStatusLabel(resp *streamResponse, err error) string {
+	if err != nil {
+		return "err"
+	}
+	if resp == nil {
+		return "nil"
+	}
+	if netflixPageUnavailable(resp) {
+		if resp.status == http.StatusOK {
+			return "soft404"
+		}
+		return http.StatusText(resp.status)
+	}
+	return "ok"
 }
 
 func sample(service, stack, status, region, detail string) StreamingSample {
@@ -253,25 +286,34 @@ func sample(service, stack, status, region, detail string) StreamingSample {
 }
 
 func checkNetflix(client *http.Client, stack string) StreamingSample {
-	// Step 1: check a licensed non-original title (Breaking Bad) to detect FULL unlock.
-	fullResp, err := streamGet(client, streamingURLs.netflixFull)
-	if err != nil {
-		return sample("netflix", stack, "error", "", errText(err))
+	// Cross-check TWO licensed non-original titles (70143836 Breaking Bad & 81280792 LEGO Ninjago)
+	// so Originals-only IPs that happen to return HTTP 200 on one title are still caught accurately.
+	full1, err1 := streamGet(client, streamingURLs.netflixFull)
+	full2, err2 := streamGet(client, streamingURLs.netflixFull2)
+	if err1 != nil && err2 != nil {
+		return sample("netflix", stack, "error", "", errText(err1))
 	}
-	region := extractNetflixRegion(fullResp)
-	if fullResp.status == http.StatusOK && !netflixPageUnavailable(fullResp) {
+	region := extractNetflixRegion(full1)
+	if region == "" {
+		region = extractNetflixRegion(full2)
+	}
+	ok1 := err1 == nil && full1.status == http.StatusOK && !netflixPageUnavailable(full1)
+	ok2 := err2 == nil && full2.status == http.StatusOK && !netflixPageUnavailable(full2)
+	if ok1 && ok2 {
 		if region == "" {
 			if loginResp, lErr := streamGet(client, streamingURLs.netflixLogin); lErr == nil {
 				region = extractNetflixRegion(loginResp)
 			}
 		}
-		return sample("netflix", stack, "unlocked", region, "full")
+		return sample("netflix", stack, "unlocked", region, "full (70143836,81280792)")
 	}
 
+	detail := "70143836=" + netflixTitleStatusLabel(full1, err1) + ",81280792=" + netflixTitleStatusLabel(full2, err2)
+
 	// Step 2: check a Netflix Original (Test Patterns) to distinguish ORIGINALS-ONLY vs BLOCKED.
-	origResp, err := streamGet(client, streamingURLs.netflixOrig)
-	if err != nil {
-		return sample("netflix", stack, "error", region, errText(err))
+	origResp, origErr := streamGet(client, streamingURLs.netflixOrig)
+	if origErr != nil {
+		return sample("netflix", stack, "error", region, detail+";orig="+errText(origErr))
 	}
 	if region == "" {
 		region = extractNetflixRegion(origResp)
@@ -282,12 +324,12 @@ func checkNetflix(client *http.Client, stack string) StreamingSample {
 				region = extractNetflixRegion(loginResp)
 			}
 		}
-		return sample("netflix", stack, "originals", region, "originals")
+		return sample("netflix", stack, "originals", region, "originals ("+detail+")")
 	}
-	if netflixPageUnavailable(fullResp) || netflixPageUnavailable(origResp) {
-		return sample("netflix", stack, "blocked", region, "")
+	if netflixPageUnavailable(full1) || netflixPageUnavailable(full2) || netflixPageUnavailable(origResp) {
+		return sample("netflix", stack, "blocked", region, detail)
 	}
-	return sample("netflix", stack, "error", region, http.StatusText(fullResp.status))
+	return sample("netflix", stack, "error", region, detail)
 }
 
 func checkDisney(client *http.Client, stack string) StreamingSample {
@@ -307,34 +349,46 @@ func checkDisney(client *http.Client, stack string) StreamingSample {
 			},
 		},
 	})
-	gqlResp, err := streamDo(client, http.MethodPost, streamingURLs.disneyGraphQL, "application/json", payload, map[string]string{
-		"Authorization": "Bearer " + disneyPublicToken,
-	})
-	if err == nil && gqlResp.status == http.StatusOK {
-		var parsed struct {
-			Extensions struct {
-				SDK struct {
-					Session struct {
-						InSupportedLocation bool `json:"inSupportedLocation"`
-						Location            struct {
-							CountryCode string `json:"countryCode"`
-						} `json:"location"`
-					} `json:"session"`
-				} `json:"sdk"`
-			} `json:"extensions"`
-		}
-		if json.Unmarshal([]byte(gqlResp.body), &parsed) == nil {
-			region := strings.ToUpper(strings.TrimSpace(parsed.Extensions.SDK.Session.Location.CountryCode))
-			if reISOCode.MatchString(region) {
-				if parsed.Extensions.SDK.Session.InSupportedLocation {
-					return sample("disney", stack, "unlocked", region, "bamgrid")
+	var (
+		gqlResp *streamResponse
+		err     error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		gqlResp, err = streamDo(client, http.MethodPost, streamingURLs.disneyGraphQL, "application/json", payload, map[string]string{
+			"Authorization": "Bearer " + disneyPublicToken,
+		})
+		if err == nil && gqlResp.status == http.StatusOK {
+			var parsed struct {
+				Extensions struct {
+					SDK struct {
+						Session struct {
+							InSupportedLocation bool `json:"inSupportedLocation"`
+							Location            struct {
+								CountryCode string `json:"countryCode"`
+							} `json:"location"`
+						} `json:"session"`
+					} `json:"sdk"`
+				} `json:"extensions"`
+			}
+			if json.Unmarshal([]byte(gqlResp.body), &parsed) == nil {
+				region := strings.ToUpper(strings.TrimSpace(parsed.Extensions.SDK.Session.Location.CountryCode))
+				if reISOCode.MatchString(region) {
+					if parsed.Extensions.SDK.Session.InSupportedLocation {
+						return sample("disney", stack, "unlocked", region, "bamgrid")
+					}
+					return sample("disney", stack, "blocked", region, "unsupported region")
 				}
-				return sample("disney", stack, "blocked", region, "unsupported region")
 			}
 		}
 	}
 
-	// Fallback to web landing page if BAMGrid API is unreachable.
+	// Fallback to web landing page if BAMGrid API is unreachable or missing location.
+	fallbackReason := "bamgrid unavailable"
+	if err != nil {
+		fallbackReason = "bamgrid: " + errText(err)
+	} else if gqlResp != nil && gqlResp.status != http.StatusOK {
+		fallbackReason = "bamgrid HTTP " + http.StatusText(gqlResp.status)
+	}
 	resp, wErr := streamGet(client, streamingURLs.disneyHome)
 	if wErr != nil {
 		if err != nil {
@@ -343,14 +397,14 @@ func checkDisney(client *http.Client, stack string) StreamingSample {
 		return sample("disney", stack, "error", "", errText(wErr))
 	}
 	if strings.Contains(resp.body, "not available in your region") || strings.Contains(resp.urlHint(), "preview") {
-		return sample("disney", stack, "blocked", "", "")
+		return sample("disney", stack, "blocked", "", fallbackReason)
 	}
 	region := ""
 	if m := reDisneyRegion.FindStringSubmatch(resp.urlHint()); m != nil {
 		region = strings.ToUpper(m[1])
 	}
 	if resp.status == http.StatusOK || (resp.status >= 300 && resp.status < 400) {
-		return sample("disney", stack, "unlocked", region, "")
+		return sample("disney", stack, "unlocked", region, fallbackReason)
 	}
 	return sample("disney", stack, "error", region, http.StatusText(resp.status))
 }
@@ -437,23 +491,47 @@ func checkAppleTV(client *http.Client, stack string) StreamingSample {
 	if err != nil {
 		return sample("appletv", stack, "error", "", errText(err))
 	}
+
+	// Prefer apps.apple.com `geo` cookie first because split-routed routers often send
+	// gspe1-ssl.ls.apple.com direct (CN) while proxying apps/tv.apple.com via HK/JP/US.
 	region := ""
-	if geoResp, gErr := streamGet(client, streamingURLs.appleGeo); gErr == nil && geoResp.status == http.StatusOK {
-		code := strings.ToUpper(strings.TrimSpace(geoResp.body))
-		if reISOCode.MatchString(code) {
+	detail := ""
+	if appsResp, aErr := streamGet(client, streamingURLs.appleApps); aErr == nil {
+		code := strings.ToUpper(strings.TrimSpace(appsResp.cookies["geo"]))
+		if reISOCode.MatchString(code) && code != "CN" {
 			region = code
+			detail = "apps-geo"
 		}
 	}
+	if region == "" {
+		if geoResp, gErr := streamGet(client, streamingURLs.appleGeo); gErr == nil && geoResp.status == http.StatusOK {
+			code := strings.ToUpper(strings.TrimSpace(geoResp.body))
+			if reISOCode.MatchString(code) && code != "CN" {
+				region = code
+				detail = "pep-gcc"
+			}
+		}
+	}
+	if region == "" {
+		if mResp, mErr := streamGet(client, streamingURLs.appleMusic); mErr == nil {
+			for _, candidate := range []string{mResp.urlHint(), mResp.location} {
+				if m := reAppleMusicRegion.FindStringSubmatch(strings.ToLower(candidate)); m != nil {
+					code := strings.ToUpper(m[1])
+					if reISOCode.MatchString(code) && code != "CN" {
+						region = code
+						detail = "music-loc"
+						break
+					}
+				}
+			}
+		}
+	}
+
 	if apiResp.status == http.StatusForbidden || apiResp.status == http.StatusUnavailableForLegalReasons {
-		return sample("appletv", stack, "blocked", region, "")
+		return sample("appletv", stack, "blocked", region, detail)
 	}
 	if apiResp.status == http.StatusOK {
-		// On split-routing proxy routers, gspe1-ssl may return CN direct while
-		// tv.apple.com API itself succeeds via proxy — avoid stamping a bogus CN flag.
-		if region == "CN" {
-			region = ""
-		}
-		return sample("appletv", stack, "unlocked", region, "")
+		return sample("appletv", stack, "unlocked", region, detail)
 	}
 	return sample("appletv", stack, "error", region, http.StatusText(apiResp.status))
 }
