@@ -104,7 +104,9 @@ type Client struct {
 	probeSys              *sysMetricsCollector // CPU% 差分需跨采样状态,单个采集协程独占
 	streamingEnabled      bool
 	streamingIntervalSec  int
+	streamingStackMode    string
 	streamingServices     []string
+	streamingForceRun     bool
 	streamingLatest       []StreamingSample
 
 	// 活跃的 traffic ticker 注册表,key 是 *time.Ticker。
@@ -2821,7 +2823,8 @@ func (c *Client) handleProbeConfigUpdate(updates map[string]string) {
 	_, hasStreaming := updates["streaming_enabled"]
 	_, hasStreamingInterval := updates["streaming_interval_sec"]
 	_, hasStreamingServices := updates["streaming_services"]
-	if !hasCPU && !hasMem && !hasDisk && !hasPing && !hasTargets && !hasInterval && !hasStreaming && !hasStreamingInterval && !hasStreamingServices {
+	_, hasStreamingStack := updates["streaming_stack_mode"]
+	if !hasCPU && !hasMem && !hasDisk && !hasPing && !hasTargets && !hasInterval && !hasStreaming && !hasStreamingInterval && !hasStreamingServices && !hasStreamingStack {
 		return // 本次下发不含探针配置
 	}
 
@@ -2858,7 +2861,18 @@ func (c *Client) handleProbeConfigUpdate(updates map[string]string) {
 		}
 	}
 	if hasStreaming {
-		c.streamingEnabled = updates["streaming_enabled"] == "1"
+		enabled := updates["streaming_enabled"] == "1"
+		if enabled && !c.streamingEnabled {
+			c.streamingForceRun = true
+		}
+		c.streamingEnabled = enabled
+	}
+	if hasStreamingStack {
+		nextMode := NormalizeStreamingStackMode(updates["streaming_stack_mode"])
+		if nextMode != c.streamingStackMode {
+			c.streamingStackMode = nextMode
+			c.streamingForceRun = true
+		}
 	}
 	if hasStreamingInterval {
 		if sec, err := strconv.Atoi(updates["streaming_interval_sec"]); err == nil {
@@ -2885,8 +2899,8 @@ func (c *Client) handleProbeConfigUpdate(updates map[string]string) {
 			c.streamingServices = valid
 		}
 	}
-	log.Printf("[Agent] probe config updated: cpu=%v mem=%v disk=%v ping=%v targets=%d streaming=%v services=%d",
-		c.probeCollectCPU, c.probeCollectMem, c.probeCollectDisk, c.probeCollectPing, len(c.probePingTargets), c.streamingEnabled, len(c.streamingServices))
+	log.Printf("[Agent] probe config updated: cpu=%v mem=%v disk=%v ping=%v targets=%d streaming=%v stack=%s services=%d",
+		c.probeCollectCPU, c.probeCollectMem, c.probeCollectDisk, c.probeCollectPing, len(c.probePingTargets), c.streamingEnabled, NormalizeStreamingStackMode(c.streamingStackMode), len(c.streamingServices))
 }
 
 // probeAnyEnabled 是否有任一采集项开启。
@@ -3012,7 +3026,10 @@ func (c *Client) runStreamingLoop() {
 			c.probeMu.Lock()
 			on := c.streamingEnabled
 			interval := c.streamingIntervalSec
+			stackMode := NormalizeStreamingStackMode(c.streamingStackMode)
 			services := append([]string(nil), c.streamingServices...)
+			force := c.streamingForceRun
+			c.streamingForceRun = false
 			c.probeMu.Unlock()
 			if !on || len(services) == 0 {
 				lastRun = time.Time{}
@@ -3021,11 +3038,11 @@ func (c *Client) runStreamingLoop() {
 			if interval < 900 {
 				interval = 3600
 			}
-			if !lastRun.IsZero() && now.Sub(lastRun) < time.Duration(interval)*time.Second {
+			if !force && !lastRun.IsZero() && now.Sub(lastRun) < time.Duration(interval)*time.Second {
 				continue
 			}
 			lastRun = now
-			samples := runStreamingChecks(services)
+			samples := runStreamingChecks(services, stackMode)
 			c.probeMu.Lock()
 			c.streamingLatest = append(c.streamingLatest, samples...)
 			if len(c.streamingLatest) > 256 {
