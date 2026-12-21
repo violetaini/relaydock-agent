@@ -122,6 +122,7 @@ type streamResponse struct {
 	status   int
 	location string
 	finalURL string
+	headers  map[string]string
 	cookies  map[string]string
 	body     string
 }
@@ -194,12 +195,19 @@ func streamDo(client *http.Client, method, rawURL, contentType string, payload [
 	if loc == "" {
 		loc = lastLocation
 	}
+	headers := map[string]string{}
+	for _, key := range []string{"physical-location", "x-tt-store-region", "store-country-code", "x-country-code"} {
+		if val := strings.TrimSpace(resp.Header.Get(key)); val != "" {
+			headers[key] = val
+		}
+	}
 	// Netflix title pages are ~1 MB; allow up to 2 MB so soft-404 markers are never truncated.
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	return &streamResponse{
 		status:   resp.StatusCode,
 		location: loc,
 		finalURL: finalURL,
+		headers:  headers,
 		cookies:  cookies,
 		body:     string(data),
 	}, nil
@@ -215,13 +223,14 @@ var (
 	reNetflixCountry   = regexp.MustCompile(`"country"\s*:\s*"([A-Z]{2})"`)
 	reNetflixReqCtry   = regexp.MustCompile(`"requestCountry"\s*:\s*\{\s*"id"\s*:\s*"([A-Z]{2})"`)
 	reDisneyRegion     = regexp.MustCompile(`disneyplus\.com/([a-z]{2})(?:[-/]|$)`)
+	reDisneyCountry    = regexp.MustCompile(`"(?:countryCode|physicalLocation)"\s*:\s*"([A-Za-z]{2})"`)
 	reGL               = regexp.MustCompile(`"GL"\s*:\s*"([A-Z]{2})"`)
 	reTraceLoc         = regexp.MustCompile(`(?m)^loc=([A-Z]{2})`)
 	reSpotifyRegion    = regexp.MustCompile(`spotify\.com/([a-z]{2})(?:[-/]|$)`)
-	reTikTokRegion     = regexp.MustCompile(`"(?:region|storeRegion)"\s*:\s*"([A-Z]{2})"`)
+	reTikTokRegion     = regexp.MustCompile(`(?i)"(?:region|storeRegion|store_region|storeCountryCode|store_country_code)"\s*:\s*"([a-z]{2})"`)
 	reTikTokAboutRoute = regexp.MustCompile(`routes/([a-z]{2})\.about`)
 	reMaxRegion        = regexp.MustCompile(`(?:hbomax|max)\.com/([a-z]{2})(?:[-/]|$)`)
-	rePrimeTerritory   = regexp.MustCompile(`"currentTerritory"\s*:\s*"([A-Z]{2})"`)
+	rePrimeTerritory   = regexp.MustCompile(`"(?:currentTerritory|territory|countryCode)"\s*:\s*"([A-Z]{2})"`)
 	rePrimeURLRegion   = regexp.MustCompile(`primevideo\.com/(?:storefront/)?([a-z]{2})(?:[-/]|$)`)
 	reBilibiliCountry  = regexp.MustCompile(`"country"\s*:\s*"([^"]+)"`)
 	reAppleMusicRegion = regexp.MustCompile(`(?:music\.apple\.com|^)/([a-z]{2})(?:/|$)`)
@@ -400,11 +409,22 @@ func checkDisney(client *http.Client, stack string) StreamingSample {
 		return sample("disney", stack, "blocked", "", fallbackReason)
 	}
 	region := ""
-	if m := reDisneyRegion.FindStringSubmatch(resp.urlHint()); m != nil {
+	if phys := strings.ToUpper(strings.TrimSpace(resp.headers["physical-location"])); reISOCode.MatchString(phys) {
+		region = phys
+	} else if m := reDisneyRegion.FindStringSubmatch(resp.urlHint()); m != nil {
 		region = strings.ToUpper(m[1])
+	} else if m := reDisneyCountry.FindStringSubmatch(resp.body); m != nil {
+		code := strings.ToUpper(m[1])
+		if reISOCode.MatchString(code) {
+			region = code
+		}
 	}
 	if resp.status == http.StatusOK || (resp.status >= 300 && resp.status < 400) {
-		return sample("disney", stack, "unlocked", region, fallbackReason)
+		detail := fallbackReason
+		if region != "" && resp.headers["physical-location"] != "" {
+			detail = "web physical-location (" + fallbackReason + ")"
+		}
+		return sample("disney", stack, "unlocked", region, detail)
 	}
 	return sample("disney", stack, "error", region, http.StatusText(resp.status))
 }
@@ -429,8 +449,48 @@ func checkTikTok(client *http.Client, stack string) StreamingSample {
 		return sample("tiktok", stack, "blocked", region, detail)
 	}
 	region := ""
-	if m := reTikTokRegion.FindStringSubmatch(resp.body); m != nil {
-		region = m[1]
+	for _, candidate := range []string{
+		resp.headers["x-tt-store-region"],
+		resp.headers["store-country-code"],
+		resp.cookies["store-country-code"],
+		resp.cookies["store-region"],
+	} {
+		if code := strings.ToUpper(strings.TrimSpace(candidate)); reISOCode.MatchString(code) {
+			region = code
+			break
+		}
+	}
+	if region == "" {
+		if m := reTikTokRegion.FindStringSubmatch(resp.body); m != nil {
+			code := strings.ToUpper(m[1])
+			if reISOCode.MatchString(code) {
+				region = code
+			}
+		}
+	}
+	if region == "" && resp.status == http.StatusOK {
+		// Fallback to /explore when the homepage omits region JSON.
+		if expResp, expErr := streamGet(client, strings.TrimRight(streamingURLs.tiktokHome, "/")+"/explore"); expErr == nil {
+			for _, candidate := range []string{
+				expResp.headers["x-tt-store-region"],
+				expResp.headers["store-country-code"],
+				expResp.cookies["store-country-code"],
+				expResp.cookies["store-region"],
+			} {
+				if code := strings.ToUpper(strings.TrimSpace(candidate)); reISOCode.MatchString(code) {
+					region = code
+					break
+				}
+			}
+			if region == "" {
+				if m := reTikTokRegion.FindStringSubmatch(expResp.body); m != nil {
+					code := strings.ToUpper(m[1])
+					if reISOCode.MatchString(code) {
+						region = code
+					}
+				}
+			}
+		}
 	}
 	if resp.status == http.StatusForbidden || strings.Contains(strings.ToLower(resp.body), "not available in your country") {
 		return sample("tiktok", stack, "blocked", region, "")
