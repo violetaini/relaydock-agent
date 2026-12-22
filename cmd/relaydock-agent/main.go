@@ -639,12 +639,13 @@ const listenCloseGrace = 5 * time.Second
 // 实现上只开关 net.Listener、复用同一个 *http.Server(从不对 Server 调 Shutdown/Close,
 // 故可对新 Listener 反复 Serve)。所有状态由 mu 保护。
 type listenGate struct {
-	mu      sync.Mutex
-	server  *http.Server
-	addr    string       // 监听地址,如 ":23889"(已含 boot 阶段冲突切换后的最终端口)
-	ln      net.Listener // 当前监听;nil 表示已关闭
-	timer   *time.Timer  // 待执行的延迟关闭
-	stopped bool         // 进程退出中,忽略后续开关
+	mu       sync.Mutex
+	server   *http.Server
+	addr     string       // 监听地址,如 ":23889"(已含 boot 阶段冲突切换后的最终端口)
+	ln       net.Listener // 当前监听;nil 表示已关闭
+	loopback bool         // 当前监听是否为回环(隐身态,仅本机 Guard 可达)
+	timer    *time.Timer  // 待执行的延迟关闭
+	stopped  bool         // 进程退出中,忽略后续开关
 }
 
 // newListenGate 接管已 bind 的 listener 并开始 Serve(初始保持监听)。
@@ -681,9 +682,26 @@ func (g *listenGate) onWSConnected() {
 		if g.stopped || g.ln == nil {
 			return
 		}
-		log.Printf("[Main] WebSocket connected; closing inbound listener on %s (stealth)", g.addr)
+		// 隐身:关闭对外监听,但保留 127.0.0.1 回环监听——本机 Guard 经
+		// http://127.0.0.1:<port>/api/child/* 部署隧道入站,全关会让隧道部署全失败。
+		// 外部仍不可达,隐身语义不变。
+		_, port, err := net.SplitHostPort(g.addr)
+		if err != nil {
+			log.Printf("[Main] WARN: parse listen addr %s failed: %v (keeping listener)", g.addr, err)
+			return
+		}
 		_ = g.ln.Close()
-		g.ln = nil
+		ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+		if err != nil {
+			log.Printf("[Main] WARN: loopback listener on 127.0.0.1:%s failed: %v (Guard tunnel deploy unavailable while stealth)", port, err)
+			g.ln = nil
+			g.loopback = false
+			return
+		}
+		g.ln = ln
+		g.loopback = true
+		log.Printf("[Main] WebSocket connected; inbound %s stealth (loopback only)", g.addr)
+		g.serve(ln)
 	})
 }
 
@@ -698,8 +716,13 @@ func (g *listenGate) onWSDisconnected() {
 		g.timer.Stop()
 		g.timer = nil
 	}
+	if g.ln != nil && !g.loopback {
+		return // 已在对外监听
+	}
 	if g.ln != nil {
-		return // 已在监听
+		_ = g.ln.Close() // 关回环监听,换回对外监听
+		g.ln = nil
+		g.loopback = false
 	}
 	var ln net.Listener
 	var err error
@@ -714,6 +737,7 @@ func (g *listenGate) onWSDisconnected() {
 		return
 	}
 	g.ln = ln
+	g.loopback = false
 	log.Printf("[Main] WebSocket down; inbound listener reopened on %s (fallback)", g.addr)
 	g.serve(ln)
 }
