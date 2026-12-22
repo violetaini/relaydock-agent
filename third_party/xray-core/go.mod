@@ -55,5 +55,5 @@ require (
 
 require (
 	github.com/quic-go/quic-go v0.61.0
-	github.com/violetaini/chitanda v1.19.36-0.20261222020847-ac4feb14e351
+	github.com/violetaini/chitanda v1.19.36-0.20261222060732-0229f0f46453
 )
