@@ -6,9 +6,11 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -19,7 +21,7 @@ import (
 type StreamingSample struct {
 	Service string `json:"service"`
 	Stack   string `json:"stack"`  // "ipv4" | "ipv6"
-	Status  string `json:"status"` // "unlocked" | "originals" | "blocked" | "error"
+	Status  string `json:"status"` // "unlocked" | "originals" | "blocked" | "unsupported" | "error"
 	Region  string `json:"region,omitempty"`
 	Detail  string `json:"detail,omitempty"`
 	At      int64  `json:"at,omitempty"`
@@ -596,8 +598,116 @@ func checkAppleTV(client *http.Client, stack string) StreamingSample {
 	return sample("appletv", stack, "error", region, http.StatusText(apiResp.status))
 }
 
+// streamingLookupIP resolves host for network ("ip4" or "ip6"). It is a
+// package-level var so tests can inject deterministic DNS answers.
+var streamingLookupIP = func(ctx context.Context, network, host string) ([]net.IP, error) {
+	return net.DefaultResolver.LookupIP(ctx, network, host)
+}
+
+// streamingPrimaryURL returns the service's primary endpoint, whose host
+// decides whether the service can be probed over IPv6 at all. It returns ""
+// for an unknown service.
+func streamingPrimaryURL(service string) string {
+	switch service {
+	case "netflix":
+		return streamingURLs.netflixFull
+	case "disney":
+		return streamingURLs.disneyGraphQL
+	case "youtube":
+		return streamingURLs.youtubePrem
+	case "chatgpt":
+		return streamingURLs.chatgptTrace
+	case "spotify":
+		return streamingURLs.spotifyPrem
+	case "tiktok":
+		return streamingURLs.tiktokHome
+	case "max":
+		return streamingURLs.hbomaxHome
+	case "primevideo":
+		return streamingURLs.primeVideo
+	case "appletv":
+		return streamingURLs.appleTVAPI
+	case "bilibili":
+		return streamingURLs.bilibiliZone
+	}
+	return ""
+}
+
+func isDNSNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
+}
+
+// streamingIPv6Precheck gates an IPv6-stack probe on the service's primary
+// endpoint actually publishing an AAAA record. Some services are IPv4-only;
+// probing them over tcp6 can only fail at dial time, which the panel would
+// render as a misleading error, so they are reported as "unsupported"
+// instead and no request is sent. It returns nil when the probe may proceed
+// (AAAA present, or the endpoint is an IPv6 literal). Genuine DNS failures
+// (timeouts, NXDOMAIN, resolver errors) keep the "error" status.
+func streamingIPv6Precheck(service, stack string) *StreamingSample {
+	rawURL := streamingPrimaryURL(service)
+	if rawURL == "" {
+		return nil // unknown service; let the switch below report it
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Hostname() == "" {
+		s := sample(service, stack, "error", "", "invalid endpoint URL: "+rawURL)
+		return &s
+	}
+	host := parsed.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.To4() != nil {
+			s := sample(service, stack, "unsupported", "", fmt.Sprintf("%s has no IPv6 (AAAA) record", host))
+			return &s
+		}
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), streamingTimeout)
+	defer cancel()
+
+	ips6, err6 := streamingLookupIP(ctx, "ip6", host)
+	if err6 == nil {
+		for _, ip := range ips6 {
+			if ip.To4() == nil && ip.To16() != nil {
+				return nil
+			}
+		}
+	} else if !isDNSNotFound(err6) {
+		s := sample(service, stack, "error", "", errText(err6))
+		return &s
+	}
+
+	// No AAAA answer (empty result or NODATA-style not-found). Only call it
+	// unsupported when the host demonstrably exists on IPv4; otherwise this
+	// is a DNS failure, not an IPv4-only service.
+	ips4, err4 := streamingLookupIP(ctx, "ip4", host)
+	if err4 == nil {
+		for _, ip := range ips4 {
+			if ip.To4() != nil {
+				s := sample(service, stack, "unsupported", "", fmt.Sprintf("%s has no IPv6 (AAAA) record", host))
+				return &s
+			}
+		}
+		s := sample(service, stack, "error", "", fmt.Sprintf("no DNS records for %s", host))
+		return &s
+	}
+	if isDNSNotFound(err4) && err6 != nil {
+		s := sample(service, stack, "error", "", errText(err6))
+		return &s
+	}
+	s := sample(service, stack, "error", "", errText(err4))
+	return &s
+}
+
 // checkStreamingService runs one service check on one stack.
 func checkStreamingService(service, stack string) StreamingSample {
+	if stack == "ipv6" {
+		if pre := streamingIPv6Precheck(service, stack); pre != nil {
+			return *pre
+		}
+	}
 	client := streamingClient(stack)
 	switch service {
 	case "netflix":
@@ -705,7 +815,8 @@ func streamingStacksForMode(stackMode string) []string {
 
 // runStreamingChecks checks every enabled service on the configured stack(s).
 // A stack with no connectivity yields error samples, which the panel renders as
-// unavailable rather than blocked.
+// unavailable rather than blocked. On the IPv6 stack, a service whose primary
+// endpoint has no AAAA record yields an unsupported sample instead.
 func runStreamingChecks(services []string, stackMode string) []StreamingSample {
 	stacks := streamingStacksForMode(stackMode)
 	at := time.Now().Unix()

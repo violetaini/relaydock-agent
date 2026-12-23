@@ -86,3 +86,4 @@ bin/
 !internal/handler/portable_upgrade_test.go
 !internal/agent/probe_startup_fallback_test.go
 !internal/handler/expiry_guard_proxy_test.go
+!internal/agent/streaming_test.go
