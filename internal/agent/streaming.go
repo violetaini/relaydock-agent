@@ -227,20 +227,20 @@ func streamGet(client *http.Client, url string) (*streamResponse, error) {
 }
 
 var (
-	reISOCode          = regexp.MustCompile(`^[A-Z]{2}$`)
-	reNetflixRegion    = regexp.MustCompile(`netflix\.com/([a-z]{2})(?:[-/]|$)`)
-	reNetflixCountry   = regexp.MustCompile(`"country"\s*:\s*"([A-Z]{2})"`)
-	reNetflixReqCtry   = regexp.MustCompile(`"requestCountry"\s*:\s*\{\s*"id"\s*:\s*"([A-Z]{2})"`)
-	reDisneyRegion     = regexp.MustCompile(`disneyplus\.com/([a-z]{2})(?:[-/]|$)`)
-	reDisneyCountry    = regexp.MustCompile(`"(?:countryCode|physicalLocation)"\s*:\s*"([A-Za-z]{2})"`)
-	reGL               = regexp.MustCompile(`"GL"\s*:\s*"([A-Z]{2})"`)
-	reTraceLoc         = regexp.MustCompile(`(?m)^loc=([A-Z]{2})`)
-	reSpotifyRegion    = regexp.MustCompile(`spotify\.com/([a-z]{2})(?:[-/]|$)`)
-	reTikTokRegion     = regexp.MustCompile(`(?i)"(?:region|storeRegion|store_region|storeCountryCode|store_country_code)"\s*:\s*"([a-z]{2})"`)
-	reTikTokAboutRoute = regexp.MustCompile(`routes/([a-z]{2})\.about`)
-	reMaxRegion        = regexp.MustCompile(`(?:hbomax|max)\.com/([a-z]{2})(?:[-/]|$)`)
-	rePrimeTerritory   = regexp.MustCompile(`"(?:currentTerritory|territory|countryCode)"\s*:\s*"([A-Z]{2})"`)
-	rePrimeURLRegion   = regexp.MustCompile(`primevideo\.com/(?:storefront/)?([a-z]{2})(?:[-/]|$)`)
+	reISOCode            = regexp.MustCompile(`^[A-Z]{2}$`)
+	reNetflixRegion      = regexp.MustCompile(`netflix\.com/([a-z]{2})(?:[-/]|$)`)
+	reNetflixCountry     = regexp.MustCompile(`"country"\s*:\s*"([A-Z]{2})"`)
+	reNetflixReqCtry     = regexp.MustCompile(`"requestCountry"\s*:\s*\{\s*"id"\s*:\s*"([A-Z]{2})"`)
+	reDisneyRegion       = regexp.MustCompile(`disneyplus\.com/([a-z]{2})(?:[-/]|$)`)
+	reDisneyCountry      = regexp.MustCompile(`"(?:countryCode|physicalLocation)"\s*:\s*"([A-Za-z]{2})"`)
+	reGL                 = regexp.MustCompile(`"GL"\s*:\s*"([A-Z]{2})"`)
+	reTraceLoc           = regexp.MustCompile(`(?m)^loc=([A-Z]{2})`)
+	reSpotifyRegion      = regexp.MustCompile(`spotify\.com/([a-z]{2})(?:[-/]|$)`)
+	reTikTokRegion       = regexp.MustCompile(`(?i)"(?:region|storeRegion|store_region|storeCountryCode|store_country_code)"\s*:\s*"([a-z]{2})"`)
+	reTikTokAboutRoute   = regexp.MustCompile(`routes/([a-z]{2})\.about`)
+	reMaxRegion          = regexp.MustCompile(`(?:hbomax|max)\.com/([a-z]{2})(?:[-/]|$)`)
+	rePrimeTerritory     = regexp.MustCompile(`"(?:currentTerritory|territory|countryCode)"\s*:\s*"([A-Z]{2})"`)
+	rePrimeURLRegion     = regexp.MustCompile(`primevideo\.com/(?:storefront/)?([a-z]{2})(?:[-/]|$)`)
 	reBilibiliCountry    = regexp.MustCompile(`"country"\s*:\s*"([^"]+)"`)
 	reAppleMusicRegion   = regexp.MustCompile(`(?:music\.apple\.com|^)/([a-z]{2})(?:/|$)`)
 	reCDNNode            = regexp.MustCompile(`=> ([a-z0-9-]+)`)
@@ -828,6 +828,18 @@ func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 	found := false
 	sawBlocked := false
 	var firstErr error
+	diag := ""
+
+	// Homepage first (the Stance-git/ip-quality fork reads the region
+	// this way): it carries PolarisSiteData country_code even when
+	// post pages bounce datacenter IPs to login/challenge. Extract
+	// regardless of status/redirect target.
+	if homeResp, err := streamDo(client, http.MethodGet, base+"/", "", nil, docHeaders); err == nil {
+		region = igRegionFromBody(homeResp.body)
+		diag = fmt.Sprintf("home:%d/%d", homeResp.status, len(homeResp.body))
+	} else if firstErr == nil {
+		firstErr = err
+	}
 
 	for _, post := range posts {
 		resp, err := streamDo(client, http.MethodGet, base+"/p/"+post.sc+"/", "", nil, docHeaders)
@@ -842,6 +854,7 @@ func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 		// pages too, and discarding it was why datacenter IPs that
 		// get bounced to login reported "no audio info" forever.
 		postRegion := igRegionFromBody(resp.body)
+		diag += fmt.Sprintf(" post:%d/%d", resp.status, len(resp.body))
 		if region == "" && postRegion != "" {
 			region = postRegion
 		}
@@ -881,66 +894,68 @@ func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 			if firstErr == nil {
 				firstErr = err
 			}
-		} else if homeResp.status == http.StatusOK {
+		} else {
 			if region == "" {
 				region = igRegionFromBody(homeResp.body)
 			}
-			lowerURL := strings.ToLower(homeResp.urlHint())
-			if !strings.Contains(lowerURL, "/accounts/login") &&
-				!strings.Contains(lowerURL, "/challenge") &&
-				!strings.Contains(homeResp.body, "executeChallenge") &&
-				!strings.Contains(homeResp.body, "Temporarily Blocked") {
-				if m := reIGLSD.FindStringSubmatch(homeResp.body); m != nil {
-					lsd := m[1]
-					parsedBase, pErr := url.Parse(base)
-					for _, post := range posts {
-						_, _ = streamDo(&jarClient, http.MethodGet, base+"/api/v1/web/get_ruling_for_content/?content_type=MEDIA&target_id="+post.pk, "", nil, map[string]string{
-							"Accept":         "*/*",
-							"X-IG-App-ID":    "936619743392459",
-							"X-ASBD-ID":      "129477",
-							"X-IG-WWW-Claim": "0",
-							"Origin":         base,
-							"Referer":        base + "/p/" + post.sc + "/",
-						})
-						csrf := ""
-						if pErr == nil && jar != nil {
-							for _, ck := range jar.Cookies(parsedBase) {
-								if ck.Name == "csrftoken" {
-									csrf = ck.Value
+			if homeResp.status == http.StatusOK {
+				lowerURL := strings.ToLower(homeResp.urlHint())
+				if !strings.Contains(lowerURL, "/accounts/login") &&
+					!strings.Contains(lowerURL, "/challenge") &&
+					!strings.Contains(homeResp.body, "executeChallenge") &&
+					!strings.Contains(homeResp.body, "Temporarily Blocked") {
+					if m := reIGLSD.FindStringSubmatch(homeResp.body); m != nil {
+						lsd := m[1]
+						parsedBase, pErr := url.Parse(base)
+						for _, post := range posts {
+							_, _ = streamDo(&jarClient, http.MethodGet, base+"/api/v1/web/get_ruling_for_content/?content_type=MEDIA&target_id="+post.pk, "", nil, map[string]string{
+								"Accept":         "*/*",
+								"X-IG-App-ID":    "936619743392459",
+								"X-ASBD-ID":      "129477",
+								"X-IG-WWW-Claim": "0",
+								"Origin":         base,
+								"Referer":        base + "/p/" + post.sc + "/",
+							})
+							csrf := ""
+							if pErr == nil && jar != nil {
+								for _, ck := range jar.Cookies(parsedBase) {
+									if ck.Name == "csrftoken" {
+										csrf = ck.Value
+									}
 								}
 							}
-						}
-						form := url.Values{
-							"lsd":                      {lsd},
-							"fb_api_caller_class":      {"RelayModern"},
-							"fb_api_req_friendly_name": {"PolarisLoggedOutDesktopWWWPostRootContentQuery"},
-							"server_timestamps":        {"true"},
-							"variables":                {`{"media_id":"` + post.pk + `"}`},
-							"doc_id":                   {"27130156389949648"},
-						}
-						gqlResp, gErr := streamDo(&jarClient, http.MethodPost, base+"/api/graphql", "application/x-www-form-urlencoded", []byte(form.Encode()), map[string]string{
-							"Accept":             "*/*",
-							"X-IG-App-ID":        "936619743392459",
-							"X-ASBD-ID":          "129477",
-							"X-IG-WWW-Claim":     "0",
-							"X-FB-Friendly-Name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
-							"X-CSRFToken":        csrf,
-							"X-FB-LSD":           lsd,
-							"X-Requested-With":   "XMLHttpRequest",
-							"Origin":             base,
-							"Referer":            base + "/p/" + post.sc + "/",
-							"Sec-Fetch-Site":     "same-origin",
-							"Sec-Fetch-Mode":     "cors",
-							"Sec-Fetch-Dest":     "empty",
-						})
-						if gErr != nil || gqlResp.status != http.StatusOK {
-							continue
-						}
-						if gm := reIGMuteAudio.FindStringSubmatch(gqlResp.body); gm != nil {
-							mute = gm[1]
-							source = "graphql"
-							found = true
-							break
+							form := url.Values{
+								"lsd":                      {lsd},
+								"fb_api_caller_class":      {"RelayModern"},
+								"fb_api_req_friendly_name": {"PolarisLoggedOutDesktopWWWPostRootContentQuery"},
+								"server_timestamps":        {"true"},
+								"variables":                {`{"media_id":"` + post.pk + `"}`},
+								"doc_id":                   {"27130156389949648"},
+							}
+							gqlResp, gErr := streamDo(&jarClient, http.MethodPost, base+"/api/graphql", "application/x-www-form-urlencoded", []byte(form.Encode()), map[string]string{
+								"Accept":             "*/*",
+								"X-IG-App-ID":        "936619743392459",
+								"X-ASBD-ID":          "129477",
+								"X-IG-WWW-Claim":     "0",
+								"X-FB-Friendly-Name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+								"X-CSRFToken":        csrf,
+								"X-FB-LSD":           lsd,
+								"X-Requested-With":   "XMLHttpRequest",
+								"Origin":             base,
+								"Referer":            base + "/p/" + post.sc + "/",
+								"Sec-Fetch-Site":     "same-origin",
+								"Sec-Fetch-Mode":     "cors",
+								"Sec-Fetch-Dest":     "empty",
+							})
+							if gErr != nil || gqlResp.status != http.StatusOK {
+								continue
+							}
+							if gm := reIGMuteAudio.FindStringSubmatch(gqlResp.body); gm != nil {
+								mute = gm[1]
+								source = "graphql"
+								found = true
+								break
+							}
 						}
 					}
 				}
@@ -974,7 +989,7 @@ func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 	if firstErr != nil {
 		return sample("instagram", stack, "error", region, errText(firstErr))
 	}
-	return sample("instagram", stack, "error", region, "no audio info")
+	return sample("instagram", stack, "error", region, "no audio info "+diag)
 }
 
 // checkStreamingService runs one service check on one stack.

@@ -309,7 +309,7 @@ func TestCheckInstagramAudioCountryCodeFallback(t *testing.T) {
 			body:       `<html><body>hello</body></html>`,
 			wantStatus: "error",
 			wantRegion: "",
-			wantDetail: "no audio info",
+			wantDetail: "no audio info home:200/31 post:200/31 post:200/31",
 		},
 	}
 	for _, tc := range tests {
