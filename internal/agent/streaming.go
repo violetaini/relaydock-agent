@@ -30,7 +30,7 @@ type StreamingSample struct {
 // StreamingServices is the curated service list the panel can enable.
 var StreamingServices = []string{
 	"netflix", "disney", "youtube", "chatgpt", "spotify",
-	"tiktok", "max", "primevideo", "appletv", "bilibili",
+	"tiktok", "max", "primevideo", "appletv", "bilibili", "meta",
 }
 
 const (
@@ -60,6 +60,8 @@ var (
 		appleGeo      string
 		appleMusic    string
 		bilibiliZone  string
+		metaFacebook  string
+		metaWhatsApp  string
 	}{
 		netflixFull:   "https://www.netflix.com/title/70143836",
 		netflixFull2:  "https://www.netflix.com/title/81280792",
@@ -79,6 +81,8 @@ var (
 		appleGeo:      "https://gspe1-ssl.ls.apple.com/pep/gcc",
 		appleMusic:    "https://music.apple.com/",
 		bilibiliZone:  "https://api.bilibili.com/x/web-interface/zone",
+		metaFacebook:  "https://www.facebook.com/business/",
+		metaWhatsApp:  "https://www.whatsapp.com/",
 	}
 )
 
@@ -234,9 +238,11 @@ var (
 	reMaxRegion        = regexp.MustCompile(`(?:hbomax|max)\.com/([a-z]{2})(?:[-/]|$)`)
 	rePrimeTerritory   = regexp.MustCompile(`"(?:currentTerritory|territory|countryCode)"\s*:\s*"([A-Z]{2})"`)
 	rePrimeURLRegion   = regexp.MustCompile(`primevideo\.com/(?:storefront/)?([a-z]{2})(?:[-/]|$)`)
-	reBilibiliCountry  = regexp.MustCompile(`"country"\s*:\s*"([^"]+)"`)
-	reAppleMusicRegion = regexp.MustCompile(`(?:music\.apple\.com|^)/([a-z]{2})(?:/|$)`)
-	reCDNNode          = regexp.MustCompile(`=> ([a-z0-9-]+)`)
+	reBilibiliCountry    = regexp.MustCompile(`"country"\s*:\s*"([^"]+)"`)
+	reAppleMusicRegion   = regexp.MustCompile(`(?:music\.apple\.com|^)/([a-z]{2})(?:/|$)`)
+	reCDNNode            = regexp.MustCompile(`=> ([a-z0-9-]+)`)
+	reMetaFacebookRegion = regexp.MustCompile(`"country":"([A-Z]{2})","salesRegion"`)
+	reMetaWhatsAppRegion = regexp.MustCompile(`"?ipCountry"?:"([A-Z]{2})"`)
 )
 
 func extractNetflixRegion(resp *streamResponse) string {
@@ -701,6 +707,81 @@ func streamingIPv6Precheck(service, stack string) *StreamingSample {
 	return &s
 }
 
+func metaResponseBlockedOrRegion(resp *streamResponse, re *regexp.Regexp) (region string, blocked bool) {
+	if resp == nil {
+		return "", false
+	}
+	if strings.Contains(resp.body, "executeChallenge") || strings.Contains(resp.body, "Temporarily Blocked") {
+		return "", false
+	}
+	if resp.status == http.StatusForbidden || resp.status == http.StatusUnavailableForLegalReasons {
+		return "", true
+	}
+	lowerURL := strings.ToLower(resp.urlHint())
+	if resp.status == http.StatusOK && !strings.Contains(lowerURL, "/login") && !strings.Contains(lowerURL, "/checkpoint") {
+		if m := re.FindStringSubmatch(resp.body); m != nil {
+			code := strings.ToUpper(strings.TrimSpace(m[1]))
+			if reISOCode.MatchString(code) {
+				return code, false
+			}
+		}
+	}
+	return "", false
+}
+
+// checkMeta follows IPQuality's MediaUnlockTest_Meta logic: probe Facebook Business
+// first and fall back to WhatsApp to determine the IP's Meta region/block status.
+func checkMeta(client *http.Client, stack string) StreamingSample {
+	headers := map[string]string{
+		"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		"Accept-Language": "en-US,en;q=0.9",
+		"Sec-Fetch-Dest":  "document",
+		"Sec-Fetch-Mode":  "navigate",
+		"Sec-Fetch-Site":  "none",
+	}
+	region := ""
+	detail := ""
+	sawBlocked := false
+
+	resp1, err1 := streamDo(client, http.MethodGet, streamingURLs.metaFacebook, "", nil, headers)
+	if err1 == nil {
+		if r, blocked := metaResponseBlockedOrRegion(resp1, reMetaFacebookRegion); blocked {
+			sawBlocked = true
+		} else if r != "" {
+			region = r
+			detail = "facebook"
+		}
+	}
+
+	var err2 error
+	if region == "" && !sawBlocked {
+		var resp2 *streamResponse
+		resp2, err2 = streamDo(client, http.MethodGet, streamingURLs.metaWhatsApp, "", nil, headers)
+		if err2 == nil {
+			if r, blocked := metaResponseBlockedOrRegion(resp2, reMetaWhatsAppRegion); blocked {
+				sawBlocked = true
+			} else if r != "" {
+				region = r
+				detail = "whatsapp"
+			}
+		}
+	}
+
+	if sawBlocked {
+		return sample("meta", stack, "blocked", "", "blocked")
+	}
+	if region == "CN" {
+		return sample("meta", stack, "blocked", "CN", "CN")
+	}
+	if reISOCode.MatchString(region) {
+		return sample("meta", stack, "unlocked", region, detail)
+	}
+	if err1 != nil && err2 != nil {
+		return sample("meta", stack, "error", "", errText(err1))
+	}
+	return sample("meta", stack, "error", "", "no region")
+}
+
 // checkStreamingService runs one service check on one stack.
 func checkStreamingService(service, stack string) StreamingSample {
 	if stack == "ipv6" {
@@ -790,6 +871,8 @@ func checkStreamingService(service, stack string) StreamingSample {
 			return sample(service, stack, "unlocked", region, "")
 		}
 		return sample(service, stack, "error", region, http.StatusText(resp.status))
+	case "meta":
+		return checkMeta(client, stack)
 	}
 	return sample(service, stack, "error", "", "unknown service")
 }
