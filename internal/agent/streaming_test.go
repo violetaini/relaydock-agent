@@ -260,3 +260,72 @@ func TestCheckStreamingServiceIPv6WithAAAAProbesNormally(t *testing.T) {
 		t.Fatal("server hits = 0, want the probe request to go out")
 	}
 }
+
+func TestCheckInstagramAudioCountryCodeFallback(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		wantStatus string
+		wantRegion string
+		wantDetail string
+	}{
+		{
+			name:       "country_code only unlocked",
+			body:       `<script>"PolarisSiteData",[],{"country_code":"HK"}</script>`,
+			wantStatus: "unlocked",
+			wantRegion: "HK",
+			wantDetail: "country_code",
+		},
+		{
+			name:       "country_code CN blocked",
+			body:       `<script>"PolarisSiteData",[],{"country_code":"CN"}</script>`,
+			wantStatus: "blocked",
+			wantRegion: "CN",
+			wantDetail: "CN",
+		},
+		{
+			name:       "bare country_code fallback",
+			body:       `<script>{"country_code":"JP"}</script>`,
+			wantStatus: "unlocked",
+			wantRegion: "JP",
+			wantDetail: "country_code",
+		},
+		{
+			name:       "mute flag wins over country_code",
+			body:       `<script>"PolarisSiteData",[],{"country_code":"HK"}</script><script>"music_consumption_info":{"should_mute_audio":true}</script>`,
+			wantStatus: "blocked",
+			wantRegion: "HK",
+			wantDetail: "muted",
+		},
+		{
+			name:       "mute false unlocked via post",
+			body:       `<script>"PolarisSiteData",[],{"country_code":"US"}</script><script>"music_consumption_info":{"should_mute_audio":false}</script>`,
+			wantStatus: "unlocked",
+			wantRegion: "US",
+			wantDetail: "post",
+		},
+		{
+			name:       "no region no mute stays error",
+			body:       `<html><body>hello</body></html>`,
+			wantStatus: "error",
+			wantRegion: "",
+			wantDetail: "no audio info",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			orig := streamingURLs.igBaseURL
+			streamingURLs.igBaseURL = srv.URL
+			t.Cleanup(func() { streamingURLs.igBaseURL = orig })
+
+			got := checkInstagramAudio(srv.Client(), "ipv4")
+			if got.Status != tc.wantStatus || got.Region != tc.wantRegion || got.Detail != tc.wantDetail {
+				t.Fatalf("sample = %+v, want status=%q region=%q detail=%q", got, tc.wantStatus, tc.wantRegion, tc.wantDetail)
+			}
+		})
+	}
+}

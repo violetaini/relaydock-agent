@@ -247,6 +247,7 @@ var (
 	reMetaFacebookRegion = regexp.MustCompile(`"country":"([A-Z]{2})","salesRegion"`)
 	reMetaWhatsAppRegion = regexp.MustCompile(`"?ipCountry"?:"([A-Z]{2})"`)
 	reIGSiteRegion       = regexp.MustCompile(`"PolarisSiteData",\[\],\{"country_code":"([A-Z]{2})"`)
+	reIGCountryCode      = regexp.MustCompile(`"country_code":"([A-Z]{2})"`)
 	reIGMuteAudio        = regexp.MustCompile(`"music_consumption_info":\{[^}]*"should_mute_audio":(true|false)`)
 	reIGLSD              = regexp.MustCompile(`"LSD",\[\],\{"token":"([^"]+)"`)
 )
@@ -788,10 +789,25 @@ func checkMeta(client *http.Client, stack string) StreamingSample {
 	return sample("meta", stack, "error", "", "no region")
 }
 
-// checkInstagramAudio follows IPQuality's MediaUnlockTest_InstagramAudio logic:
-// inspect public Instagram post pages for PolarisSiteData country_code and
-// music_consumption_info.should_mute_audio, falling back to the logged-out
-// GraphQL query with LSD/CSRF tokens when direct HTML omits the flag.
+// igRegionFromBody extracts the PolarisSiteData country_code from an
+// Instagram page, falling back to any bare country_code field (the
+// Stance-git/ip-quality fork reads the region the same way).
+func igRegionFromBody(body string) string {
+	if m := reIGSiteRegion.FindStringSubmatch(body); m != nil {
+		return strings.ToUpper(strings.TrimSpace(m[1]))
+	}
+	if m := reIGCountryCode.FindStringSubmatch(body); m != nil {
+		return strings.ToUpper(strings.TrimSpace(m[1]))
+	}
+	return ""
+}
+
+// checkInstagramAudio inspects public Instagram post pages for
+// PolarisSiteData country_code and music_consumption_info.should_mute_audio,
+// falling back to the logged-out GraphQL query with LSD/CSRF tokens when
+// direct HTML omits the flag. Current IG pages no longer embed
+// should_mute_audio, so when the mute flag cannot be obtained the
+// country_code alone decides: CN is blocked, anything else unlocked.
 func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 	base := strings.TrimRight(streamingURLs.igBaseURL, "/")
 	posts := []struct{ sc, pk string }{
@@ -833,10 +849,7 @@ func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 			continue
 		}
 		if resp.status == http.StatusOK {
-			postRegion := ""
-			if m := reIGSiteRegion.FindStringSubmatch(resp.body); m != nil {
-				postRegion = strings.ToUpper(strings.TrimSpace(m[1]))
-			}
+			postRegion := igRegionFromBody(resp.body)
 			if m := reIGMuteAudio.FindStringSubmatch(resp.body); m != nil {
 				mute = m[1]
 				if postRegion != "" {
@@ -868,9 +881,7 @@ func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 				!strings.Contains(homeResp.body, "executeChallenge") &&
 				!strings.Contains(homeResp.body, "Temporarily Blocked") {
 				if region == "" {
-					if m := reIGSiteRegion.FindStringSubmatch(homeResp.body); m != nil {
-						region = strings.ToUpper(strings.TrimSpace(m[1]))
-					}
+					region = igRegionFromBody(homeResp.body)
 				}
 				if m := reIGLSD.FindStringSubmatch(homeResp.body); m != nil {
 					lsd := m[1]
@@ -944,6 +955,14 @@ func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 			return sample("instagram", stack, "blocked", "CN", "CN")
 		}
 		return sample("instagram", stack, "blocked", region, "blocked")
+	}
+	// No should_mute_audio anywhere (current IG pages omit it): the
+	// PolarisSiteData country_code is the verdict on its own.
+	if region != "" {
+		if region == "CN" {
+			return sample("instagram", stack, "blocked", "CN", "CN")
+		}
+		return sample("instagram", stack, "unlocked", region, "country_code")
 	}
 	if firstErr != nil {
 		return sample("instagram", stack, "error", region, errText(firstErr))
