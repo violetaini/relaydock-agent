@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"regexp"
 	"strings"
@@ -249,7 +248,6 @@ var (
 	reIGSiteRegion       = regexp.MustCompile(`"PolarisSiteData",\[\],\{"country_code":"([A-Z]{2})"`)
 	reIGCountryCode      = regexp.MustCompile(`"country_code":"([A-Z]{2})"`)
 	reIGMuteAudio        = regexp.MustCompile(`"music_consumption_info":\{[^}]*"should_mute_audio":(true|false)`)
-	reIGLSD              = regexp.MustCompile(`"LSD",\[\],\{"token":"([^"]+)"`)
 )
 
 func extractNetflixRegion(resp *streamResponse) string {
@@ -802,18 +800,15 @@ func igRegionFromBody(body string) string {
 	return ""
 }
 
-// checkInstagramAudio inspects public Instagram post pages for
-// PolarisSiteData country_code and music_consumption_info.should_mute_audio,
-// falling back to the logged-out GraphQL query with LSD/CSRF tokens when
-// direct HTML omits the flag. Current IG pages no longer embed
-// should_mute_audio, so when the mute flag cannot be obtained the
-// country_code alone decides: CN is blocked, anything else unlocked.
+// checkInstagramAudio makes a single homepage request and reads the
+// PolarisSiteData country_code (the Stance-git/ip-quality fork reads
+// the region the same way): CN is blocked, anything else unlocked.
+// The old post-page + GraphQL mute probe fired ~10 requests per
+// round per stack and got datacenter IPs rate-limited (429) by IG,
+// so it is gone; should_mute_audio is only honoured if the homepage
+// itself happens to embed it.
 func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 	base := strings.TrimRight(streamingURLs.igBaseURL, "/")
-	posts := []struct{ sc, pk string }{
-		{sc: "DgYNo9lBlfi", pk: "4042040655068157922"},
-		{sc: "DgdXP7MBPFz", pk: "4043490289862898035"},
-	}
 	docHeaders := map[string]string{
 		"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 		"Accept-Language": "en-US,en;q=0.9",
@@ -821,175 +816,32 @@ func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 		"Sec-Fetch-Mode":  "navigate",
 		"Sec-Fetch-Site":  "none",
 	}
-
-	region := ""
-	mute := ""
-	source := ""
-	found := false
-	sawBlocked := false
-	var firstErr error
-	diag := ""
-
-	// Homepage first (the Stance-git/ip-quality fork reads the region
-	// this way): it carries PolarisSiteData country_code even when
-	// post pages bounce datacenter IPs to login/challenge. Extract
-	// regardless of status/redirect target.
-	if homeResp, err := streamDo(client, http.MethodGet, base+"/", "", nil, docHeaders); err == nil {
-		region = igRegionFromBody(homeResp.body)
-		diag = fmt.Sprintf("home:%d/%d", homeResp.status, len(homeResp.body))
-	} else if firstErr == nil {
-		firstErr = err
+	resp, err := streamDo(client, http.MethodGet, base+"/", "", nil, docHeaders)
+	if err != nil {
+		return sample("instagram", stack, "error", "", errText(err))
 	}
-
-	for _, post := range posts {
-		resp, err := streamDo(client, http.MethodGet, base+"/p/"+post.sc+"/", "", nil, docHeaders)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		// Extract the region before any login/challenge/rate-limit
-		// bail-out: IG serves PolarisSiteData country_code on those
-		// pages too, and discarding it was why datacenter IPs that
-		// get bounced to login reported "no audio info" forever.
-		postRegion := igRegionFromBody(resp.body)
-		diag += fmt.Sprintf(" post:%d/%d", resp.status, len(resp.body))
-		if region == "" && postRegion != "" {
-			region = postRegion
-		}
-		if strings.Contains(resp.body, "executeChallenge") || strings.Contains(resp.body, "Temporarily Blocked") {
-			continue
-		}
-		if resp.status == http.StatusForbidden || resp.status == http.StatusUnavailableForLegalReasons {
-			sawBlocked = true
-			break
-		}
-		lowerURL := strings.ToLower(resp.urlHint())
-		if strings.Contains(lowerURL, "/accounts/login") || strings.Contains(lowerURL, "/challenge") || resp.status == http.StatusTooManyRequests {
-			continue
-		}
-		if resp.status == http.StatusOK {
-			if m := reIGMuteAudio.FindStringSubmatch(resp.body); m != nil {
-				mute = m[1]
-				if postRegion != "" {
-					region = postRegion
-				}
-				source = "post"
-				found = true
-				break
-			}
-			if region == "" && postRegion != "" {
-				region = postRegion
-			}
-		}
+	// Extract regardless of status/redirect target: IG embeds
+	// PolarisSiteData country_code on login/challenge pages too.
+	region := igRegionFromBody(resp.body)
+	if resp.status == http.StatusTooManyRequests && region == "" {
+		return sample("instagram", stack, "error", "", fmt.Sprintf("rate limited (429) home:%d/%d", resp.status, len(resp.body)))
 	}
-
-	if !found && !sawBlocked {
-		jar, _ := cookiejar.New(nil)
-		jarClient := *client
-		jarClient.Jar = jar
-		homeResp, err := streamDo(&jarClient, http.MethodGet, base+"/", "", nil, docHeaders)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-		} else {
-			if region == "" {
-				region = igRegionFromBody(homeResp.body)
-			}
-			if homeResp.status == http.StatusOK {
-				lowerURL := strings.ToLower(homeResp.urlHint())
-				if !strings.Contains(lowerURL, "/accounts/login") &&
-					!strings.Contains(lowerURL, "/challenge") &&
-					!strings.Contains(homeResp.body, "executeChallenge") &&
-					!strings.Contains(homeResp.body, "Temporarily Blocked") {
-					if m := reIGLSD.FindStringSubmatch(homeResp.body); m != nil {
-						lsd := m[1]
-						parsedBase, pErr := url.Parse(base)
-						for _, post := range posts {
-							_, _ = streamDo(&jarClient, http.MethodGet, base+"/api/v1/web/get_ruling_for_content/?content_type=MEDIA&target_id="+post.pk, "", nil, map[string]string{
-								"Accept":         "*/*",
-								"X-IG-App-ID":    "936619743392459",
-								"X-ASBD-ID":      "129477",
-								"X-IG-WWW-Claim": "0",
-								"Origin":         base,
-								"Referer":        base + "/p/" + post.sc + "/",
-							})
-							csrf := ""
-							if pErr == nil && jar != nil {
-								for _, ck := range jar.Cookies(parsedBase) {
-									if ck.Name == "csrftoken" {
-										csrf = ck.Value
-									}
-								}
-							}
-							form := url.Values{
-								"lsd":                      {lsd},
-								"fb_api_caller_class":      {"RelayModern"},
-								"fb_api_req_friendly_name": {"PolarisLoggedOutDesktopWWWPostRootContentQuery"},
-								"server_timestamps":        {"true"},
-								"variables":                {`{"media_id":"` + post.pk + `"}`},
-								"doc_id":                   {"27130156389949648"},
-							}
-							gqlResp, gErr := streamDo(&jarClient, http.MethodPost, base+"/api/graphql", "application/x-www-form-urlencoded", []byte(form.Encode()), map[string]string{
-								"Accept":             "*/*",
-								"X-IG-App-ID":        "936619743392459",
-								"X-ASBD-ID":          "129477",
-								"X-IG-WWW-Claim":     "0",
-								"X-FB-Friendly-Name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
-								"X-CSRFToken":        csrf,
-								"X-FB-LSD":           lsd,
-								"X-Requested-With":   "XMLHttpRequest",
-								"Origin":             base,
-								"Referer":            base + "/p/" + post.sc + "/",
-								"Sec-Fetch-Site":     "same-origin",
-								"Sec-Fetch-Mode":     "cors",
-								"Sec-Fetch-Dest":     "empty",
-							})
-							if gErr != nil || gqlResp.status != http.StatusOK {
-								continue
-							}
-							if gm := reIGMuteAudio.FindStringSubmatch(gqlResp.body); gm != nil {
-								mute = gm[1]
-								source = "graphql"
-								found = true
-								break
-							}
-						}
-					}
-				}
-			}
-		}
+	if region == "CN" {
+		return sample("instagram", stack, "blocked", "CN", "CN")
 	}
-
-	if found {
-		if region == "CN" {
-			return sample("instagram", stack, "blocked", "CN", "CN")
+	if m := reIGMuteAudio.FindStringSubmatch(resp.body); m != nil {
+		if m[1] == "true" {
+			return sample("instagram", stack, "blocked", region, "muted")
 		}
-		if mute == "false" {
-			return sample("instagram", stack, "unlocked", region, source)
-		}
-		return sample("instagram", stack, "blocked", region, "muted")
+		return sample("instagram", stack, "unlocked", region, "homepage")
 	}
-	if sawBlocked {
-		if region == "CN" {
-			return sample("instagram", stack, "blocked", "CN", "CN")
-		}
-		return sample("instagram", stack, "blocked", region, "blocked")
-	}
-	// No should_mute_audio anywhere (current IG pages omit it): the
-	// PolarisSiteData country_code is the verdict on its own.
 	if region != "" {
-		if region == "CN" {
-			return sample("instagram", stack, "blocked", "CN", "CN")
-		}
 		return sample("instagram", stack, "unlocked", region, "country_code")
 	}
-	if firstErr != nil {
-		return sample("instagram", stack, "error", region, errText(firstErr))
+	if resp.status == http.StatusForbidden || resp.status == http.StatusUnavailableForLegalReasons {
+		return sample("instagram", stack, "blocked", region, "blocked")
 	}
-	return sample("instagram", stack, "error", region, "no audio info "+diag)
+	return sample("instagram", stack, "error", region, fmt.Sprintf("no audio info home:%d/%d", resp.status, len(resp.body)))
 }
 
 // checkStreamingService runs one service check on one stack.

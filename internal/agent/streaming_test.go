@@ -298,23 +298,28 @@ func TestCheckInstagramAudioCountryCodeFallback(t *testing.T) {
 			wantDetail: "muted",
 		},
 		{
-			name:       "mute false unlocked via post",
+			name:       "mute false unlocked via homepage",
 			body:       `<script>"PolarisSiteData",[],{"country_code":"US"}</script><script>"music_consumption_info":{"should_mute_audio":false}</script>`,
 			wantStatus: "unlocked",
 			wantRegion: "US",
-			wantDetail: "post",
+			wantDetail: "homepage",
 		},
 		{
 			name:       "no region no mute stays error",
 			body:       `<html><body>hello</body></html>`,
 			wantStatus: "error",
 			wantRegion: "",
-			wantDetail: "no audio info home:200/31 post:200/31 post:200/31",
+			wantDetail: "no audio info home:200/31",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			hits := 0
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits++
+				if r.URL.Path != "/" {
+					t.Errorf("unexpected path %q, want homepage only", r.URL.Path)
+				}
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer srv.Close()
@@ -325,6 +330,9 @@ func TestCheckInstagramAudioCountryCodeFallback(t *testing.T) {
 			got := checkInstagramAudio(srv.Client(), "ipv4")
 			if got.Status != tc.wantStatus || got.Region != tc.wantRegion || got.Detail != tc.wantDetail {
 				t.Fatalf("sample = %+v, want status=%q region=%q detail=%q", got, tc.wantStatus, tc.wantRegion, tc.wantDetail)
+			}
+			if hits != 1 {
+				t.Fatalf("server hits = %d, want exactly 1 homepage request", hits)
 			}
 		})
 	}
@@ -350,5 +358,20 @@ func TestCheckInstagramAudioLoginPageCountryCode(t *testing.T) {
 	got := checkInstagramAudio(srv.Client(), "ipv4")
 	if got.Status != "unlocked" || got.Region != "HK" || got.Detail != "country_code" {
 		t.Fatalf("sample = %+v, want unlocked HK country_code", got)
+	}
+}
+
+func TestCheckInstagramAudioRateLimited(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	orig := streamingURLs.igBaseURL
+	streamingURLs.igBaseURL = srv.URL
+	t.Cleanup(func() { streamingURLs.igBaseURL = orig })
+
+	got := checkInstagramAudio(srv.Client(), "ipv4")
+	if got.Status != "error" || !strings.Contains(got.Detail, "rate limited (429)") {
+		t.Fatalf("sample = %+v, want error rate limited (429)", got)
 	}
 }
