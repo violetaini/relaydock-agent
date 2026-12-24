@@ -837,6 +837,14 @@ func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 			}
 			continue
 		}
+		// Extract the region before any login/challenge/rate-limit
+		// bail-out: IG serves PolarisSiteData country_code on those
+		// pages too, and discarding it was why datacenter IPs that
+		// get bounced to login reported "no audio info" forever.
+		postRegion := igRegionFromBody(resp.body)
+		if region == "" && postRegion != "" {
+			region = postRegion
+		}
 		if strings.Contains(resp.body, "executeChallenge") || strings.Contains(resp.body, "Temporarily Blocked") {
 			continue
 		}
@@ -849,7 +857,6 @@ func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 			continue
 		}
 		if resp.status == http.StatusOK {
-			postRegion := igRegionFromBody(resp.body)
 			if m := reIGMuteAudio.FindStringSubmatch(resp.body); m != nil {
 				mute = m[1]
 				if postRegion != "" {
@@ -875,14 +882,14 @@ func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
 				firstErr = err
 			}
 		} else if homeResp.status == http.StatusOK {
+			if region == "" {
+				region = igRegionFromBody(homeResp.body)
+			}
 			lowerURL := strings.ToLower(homeResp.urlHint())
 			if !strings.Contains(lowerURL, "/accounts/login") &&
 				!strings.Contains(lowerURL, "/challenge") &&
 				!strings.Contains(homeResp.body, "executeChallenge") &&
 				!strings.Contains(homeResp.body, "Temporarily Blocked") {
-				if region == "" {
-					region = igRegionFromBody(homeResp.body)
-				}
 				if m := reIGLSD.FindStringSubmatch(homeResp.body); m != nil {
 					lsd := m[1]
 					parsedBase, pErr := url.Parse(base)

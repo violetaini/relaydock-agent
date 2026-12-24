@@ -329,3 +329,26 @@ func TestCheckInstagramAudioCountryCodeFallback(t *testing.T) {
 		})
 	}
 }
+
+// Datacenter IPs get bounced to the login page for both the post and
+// the homepage; IG still embeds PolarisSiteData country_code there,
+// and that region must decide the verdict instead of "no audio info".
+func TestCheckInstagramAudioLoginPageCountryCode(t *testing.T) {
+	loginBody := `<script>"PolarisSiteData",[],{"country_code":"HK"}</script><form>login</form>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/accounts/login") {
+			_, _ = w.Write([]byte(loginBody))
+			return
+		}
+		http.Redirect(w, r, "/accounts/login/?next="+r.URL.Path, http.StatusFound)
+	}))
+	defer srv.Close()
+	orig := streamingURLs.igBaseURL
+	streamingURLs.igBaseURL = srv.URL
+	t.Cleanup(func() { streamingURLs.igBaseURL = orig })
+
+	got := checkInstagramAudio(srv.Client(), "ipv4")
+	if got.Status != "unlocked" || got.Region != "HK" || got.Detail != "country_code" {
+		t.Fatalf("sample = %+v, want unlocked HK country_code", got)
+	}
+}
