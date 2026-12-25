@@ -30,7 +30,7 @@ type StreamingSample struct {
 // StreamingServices is the curated service list the panel can enable.
 var StreamingServices = []string{
 	"netflix", "disney", "youtube", "chatgpt", "spotify",
-	"tiktok", "max", "primevideo", "appletv", "bilibili", "meta", "instagram",
+	"tiktok", "max", "primevideo", "appletv", "bilibili", "meta", "gemini",
 }
 
 const (
@@ -62,7 +62,8 @@ var (
 		bilibiliZone  string
 		metaFacebook  string
 		metaWhatsApp  string
-		igBaseURL     string
+		geminiBatch   string
+		geminiApp     string
 	}{
 		netflixFull:   "https://www.netflix.com/title/70143836",
 		netflixFull2:  "https://www.netflix.com/title/81280792",
@@ -84,7 +85,8 @@ var (
 		bilibiliZone:  "https://api.bilibili.com/x/web-interface/zone",
 		metaFacebook:  "https://www.facebook.com/business/",
 		metaWhatsApp:  "https://www.whatsapp.com/",
-		igBaseURL:     "https://www.instagram.com",
+		geminiBatch:   "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=K4WWud&hl=en",
+		geminiApp:     "https://gemini.google.com/app?hl=en",
 	}
 )
 
@@ -245,9 +247,9 @@ var (
 	reCDNNode            = regexp.MustCompile(`=> ([a-z0-9-]+)`)
 	reMetaFacebookRegion = regexp.MustCompile(`"country":"([A-Z]{2})","salesRegion"`)
 	reMetaWhatsAppRegion = regexp.MustCompile(`"?ipCountry"?:"([A-Z]{2})"`)
-	reIGSiteRegion       = regexp.MustCompile(`"PolarisSiteData",\[\],\{"country_code":"([A-Z]{2})"`)
-	reIGCountryCode      = regexp.MustCompile(`"country_code":"([A-Z]{2})"`)
-	reIGMuteAudio        = regexp.MustCompile(`"music_consumption_info":\{[^}]*"should_mute_audio":(true|false)`)
+	reGeminiSWML         = regexp.MustCompile(`\[\[\\"([^\\"]+)\\",\\"SWML_DESCRIPTION`)
+	reGeminiSWMLPlain    = regexp.MustCompile(`\[\["([^"]+)","SWML_DESCRIPTION"`)
+	reGeminiISO3         = regexp.MustCompile(`,2,1,200,"([A-Z]{3})"`)
 )
 
 func extractNetflixRegion(resp *streamResponse) string {
@@ -640,6 +642,8 @@ func streamingPrimaryURL(service string) string {
 		return streamingURLs.appleTVAPI
 	case "bilibili":
 		return streamingURLs.bilibiliZone
+	case "gemini":
+		return streamingURLs.geminiApp
 	}
 	return ""
 }
@@ -787,61 +791,282 @@ func checkMeta(client *http.Client, stack string) StreamingSample {
 	return sample("meta", stack, "error", "", "no region")
 }
 
-// igRegionFromBody extracts the PolarisSiteData country_code from an
-// Instagram page, falling back to any bare country_code field (the
-// Stance-git/ip-quality fork reads the region the same way).
-func igRegionFromBody(body string) string {
-	if m := reIGSiteRegion.FindStringSubmatch(body); m != nil {
-		return strings.ToUpper(strings.TrimSpace(m[1]))
+const geminiConsentCookie = "CONSENT=YES+cb.20220301-11-p0.en+FX+700"
+
+// Country-name -> ISO2 for the location string Gemini's K4WWud RPC
+// returns (common countries; keys are lowercase).
+var geminiCountryNames = map[string]string{
+	"china": "CN", "hong kong": "HK", "macau": "MO", "macao": "MO", "taiwan": "TW",
+	"japan": "JP", "south korea": "KR", "korea": "KR", "north korea": "KP",
+	"singapore": "SG", "malaysia": "MY", "indonesia": "ID", "thailand": "TH",
+	"vietnam": "VN", "philippines": "PH", "cambodia": "KH", "myanmar": "MM",
+	"laos": "LA", "brunei": "BN", "india": "IN", "pakistan": "PK",
+	"bangladesh": "BD", "sri lanka": "LK", "nepal": "NP", "bhutan": "BT",
+	"maldives": "MV", "mongolia": "MN", "kazakhstan": "KZ", "uzbekistan": "UZ",
+	"kyrgyzstan": "KG", "tajikistan": "TJ", "turkmenistan": "TM", "afghanistan": "AF",
+	"united states": "US", "united states of america": "US", "usa": "US",
+	"canada": "CA", "mexico": "MX", "brazil": "BR", "argentina": "AR",
+	"chile": "CL", "colombia": "CO", "peru": "PE", "venezuela": "VE",
+	"ecuador": "EC", "bolivia": "BO", "paraguay": "PY", "uruguay": "UY",
+	"guatemala": "GT", "costa rica": "CR", "panama": "PA", "dominican republic": "DO",
+	"puerto rico": "PR", "cuba": "CU", "jamaica": "JM", "bahamas": "BS",
+	"the bahamas": "BS", "trinidad and tobago": "TT", "barbados": "BB",
+	"el salvador": "SV", "honduras": "HN", "nicaragua": "NI", "haiti": "HT",
+	"belize": "BZ", "guyana": "GY", "suriname": "SR",
+	"united kingdom": "GB", "uk": "GB", "great britain": "GB", "ireland": "IE",
+	"germany": "DE", "france": "FR", "spain": "ES", "portugal": "PT",
+	"italy": "IT", "netherlands": "NL", "belgium": "BE", "luxembourg": "LU",
+	"switzerland": "CH", "austria": "AT", "poland": "PL", "czechia": "CZ",
+	"czech republic": "CZ", "slovakia": "SK", "hungary": "HU", "romania": "RO",
+	"bulgaria": "BG", "greece": "GR", "croatia": "HR", "slovenia": "SI",
+	"serbia": "RS", "bosnia and herzegovina": "BA", "montenegro": "ME",
+	"north macedonia": "MK", "macedonia": "MK", "albania": "AL", "kosovo": "XK",
+	"estonia": "EE", "latvia": "LV", "lithuania": "LT", "finland": "FI",
+	"sweden": "SE", "norway": "NO", "denmark": "DK", "iceland": "IS",
+	"malta": "MT", "cyprus": "CY", "monaco": "MC", "andorra": "AD",
+	"liechtenstein": "LI", "san marino": "SM", "vatican city": "VA",
+	"gibraltar": "GI", "isle of man": "IM", "jersey": "JE", "guernsey": "GG",
+	"faroe islands": "FO", "greenland": "GL", "moldova": "MD", "ukraine": "UA",
+	"belarus": "BY", "russia": "RU", "russian federation": "RU", "georgia": "GE",
+	"armenia": "AM", "azerbaijan": "AZ",
+	"turkey": "TR", "türkiye": "TR", "israel": "IL", "united arab emirates": "AE",
+	"uae": "AE", "saudi arabia": "SA", "qatar": "QA", "kuwait": "KW",
+	"bahrain": "BH", "oman": "OM", "jordan": "JO", "lebanon": "LB",
+	"iraq": "IQ", "iran": "IR", "syria": "SY", "yemen": "YE", "palestine": "PS",
+	"australia": "AU", "new zealand": "NZ", "fiji": "FJ", "papua new guinea": "PG",
+	"guam": "GU", "french polynesia": "PF", "new caledonia": "NC", "samoa": "WS",
+	"tonga": "TO", "vanuatu": "VU", "solomon islands": "SB",
+	"northern mariana islands": "MP",
+	"south africa":             "ZA", "egypt": "EG", "nigeria": "NG", "kenya": "KE",
+	"morocco": "MA", "algeria": "DZ", "tunisia": "TN", "libya": "LY",
+	"sudan": "SD", "south sudan": "SS", "ethiopia": "ET", "tanzania": "TZ",
+	"uganda": "UG", "ghana": "GH", "senegal": "SN", "cameroon": "CM",
+	"angola": "AO", "mozambique": "MZ", "zambia": "ZM", "zimbabwe": "ZW",
+	"botswana": "BW", "namibia": "NA", "mauritius": "MU", "madagascar": "MG",
+	"rwanda": "RW", "democratic republic of the congo": "CD", "dr congo": "CD",
+	"republic of the congo": "CG", "congo": "CG", "somalia": "SO", "mali": "ML",
+	"ivory coast": "CI", "cote d'ivoire": "CI", "côte d'ivoire": "CI",
+	"reunion": "RE", "réunion": "RE", "seychelles": "SC", "antarctica": "AQ",
+}
+
+// ISO3 -> ISO2 for the code embedded in the Gemini /app page.
+var geminiISO3ToISO2 = map[string]string{
+	"CHN": "CN", "HKG": "HK", "MAC": "MO", "TWN": "TW", "JPN": "JP",
+	"KOR": "KR", "PRK": "KP", "SGP": "SG", "MYS": "MY", "IDN": "ID",
+	"THA": "TH", "VNM": "VN", "PHL": "PH", "KHM": "KH", "MMR": "MM",
+	"LAO": "LA", "BRN": "BN", "IND": "IN", "PAK": "PK", "BGD": "BD",
+	"LKA": "LK", "NPL": "NP", "BTN": "BT", "MDV": "MV", "MNG": "MN",
+	"KAZ": "KZ", "UZB": "UZ", "KGZ": "KG", "TJK": "TJ", "TKM": "TM",
+	"AFG": "AF",
+	"USA": "US", "CAN": "CA", "MEX": "MX", "BRA": "BR", "ARG": "AR",
+	"CHL": "CL", "COL": "CO", "PER": "PE", "VEN": "VE", "ECU": "EC",
+	"BOL": "BO", "PRY": "PY", "URY": "UY", "GTM": "GT", "CRI": "CR",
+	"PAN": "PA", "DOM": "DO", "PRI": "PR", "CUB": "CU", "JAM": "JM",
+	"BHS": "BS", "TTO": "TT", "BRB": "BB", "SLV": "SV", "HND": "HN",
+	"NIC": "NI", "HTI": "HT", "BLZ": "BZ", "GUY": "GY", "SUR": "SR",
+	"GBR": "GB", "IRL": "IE", "DEU": "DE", "FRA": "FR", "ESP": "ES",
+	"PRT": "PT", "ITA": "IT", "NLD": "NL", "BEL": "BE", "LUX": "LU",
+	"CHE": "CH", "AUT": "AT", "POL": "PL", "CZE": "CZ", "SVK": "SK",
+	"HUN": "HU", "ROU": "RO", "BGR": "BG", "GRC": "GR", "HRV": "HR",
+	"SVN": "SI", "SRB": "RS", "BIH": "BA", "MNE": "ME", "MKD": "MK",
+	"ALB": "AL", "XKX": "XK", "EST": "EE", "LVA": "LV", "LTU": "LT",
+	"FIN": "FI", "SWE": "SE", "NOR": "NO", "DNK": "DK", "ISL": "IS",
+	"MLT": "MT", "CYP": "CY", "MCO": "MC", "AND": "AD", "LIE": "LI",
+	"SMR": "SM", "VAT": "VA", "GIB": "GI", "IMN": "IM", "JEY": "JE",
+	"GGY": "GG", "FRO": "FO", "GRL": "GL", "MDA": "MD", "UKR": "UA",
+	"BLR": "BY", "RUS": "RU", "GEO": "GE", "ARM": "AM", "AZE": "AZ",
+	"TUR": "TR", "ISR": "IL", "ARE": "AE", "SAU": "SA", "QAT": "QA",
+	"KWT": "KW", "BHR": "BH", "OMN": "OM", "JOR": "JO", "LBN": "LB",
+	"IRQ": "IQ", "IRN": "IR", "SYR": "SY", "YEM": "YE", "PSE": "PS",
+	"AUS": "AU", "NZL": "NZ", "FJI": "FJ", "PNG": "PG", "GUM": "GU",
+	"PYF": "PF", "NCL": "NC", "WSM": "WS", "TON": "TO", "VUT": "VU",
+	"SLB": "SB", "MNP": "MP",
+	"ZAF": "ZA", "EGY": "EG", "NGA": "NG", "KEN": "KE", "MAR": "MA",
+	"DZA": "DZ", "TUN": "TN", "LBY": "LY", "SDN": "SD", "SSD": "SS",
+	"ETH": "ET", "TZA": "TZ", "UGA": "UG", "GHA": "GH", "SEN": "SN",
+	"CMR": "CM", "AGO": "AO", "MOZ": "MZ", "ZMB": "ZM", "ZWE": "ZW",
+	"BWA": "BW", "NAM": "NA", "MUS": "MU", "MDG": "MG", "RWA": "RW",
+	"COD": "CD", "COG": "CG", "SOM": "SO", "MLI": "ML", "CIV": "CI",
+	"REU": "RE", "SYC": "SC", "ATA": "AQ",
+}
+
+func geminiCountryNameToISO2(loc string) string {
+	cand := strings.TrimSpace(loc)
+	if cand == "" {
+		return ""
 	}
-	if m := reIGCountryCode.FindStringSubmatch(body); m != nil {
-		return strings.ToUpper(strings.TrimSpace(m[1]))
+	if i := strings.LastIndex(cand, ", "); i >= 0 {
+		cand = strings.TrimSpace(cand[i+2:])
+	}
+	lookup := func(name string) string {
+		name = strings.TrimSpace(name)
+		if code := geminiCountryNames[strings.ToLower(name)]; code != "" {
+			return code
+		}
+		if i := strings.LastIndex(name, " - "); i >= 0 {
+			return geminiCountryNames[strings.ToLower(strings.TrimSpace(name[i+3:]))]
+		}
+		return ""
+	}
+	if code := lookup(cand); code != "" {
+		return code
+	}
+	if stripped := strings.Trim(cand, "0123456789- "); stripped != cand {
+		if code := lookup(stripped); code != "" {
+			return code
+		}
+	}
+	if upper := strings.ToUpper(cand); reISOCode.MatchString(upper) {
+		return upper
 	}
 	return ""
 }
 
-// checkInstagramAudio makes a single homepage request and reads the
-// PolarisSiteData country_code (the Stance-git/ip-quality fork reads
-// the region the same way): CN is blocked, anything else unlocked.
-// The old post-page + GraphQL mute probe fired ~10 requests per
-// round per stack and got datacenter IPs rate-limited (429) by IG,
-// so it is gone; should_mute_audio is only honoured if the homepage
-// itself happens to embed it.
-func checkInstagramAudio(client *http.Client, stack string) StreamingSample {
-	base := strings.TrimRight(streamingURLs.igBaseURL, "/")
-	docHeaders := map[string]string{
-		"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-		"Accept-Language": "en-US,en;q=0.9",
-		"Sec-Fetch-Dest":  "document",
-		"Sec-Fetch-Mode":  "navigate",
-		"Sec-Fetch-Site":  "none",
-	}
-	resp, err := streamDo(client, http.MethodGet, base+"/", "", nil, docHeaders)
-	if err != nil {
-		return sample("instagram", stack, "error", "", errText(err))
-	}
-	// Extract regardless of status/redirect target: IG embeds
-	// PolarisSiteData country_code on login/challenge pages too.
-	region := igRegionFromBody(resp.body)
-	if resp.status == http.StatusTooManyRequests && region == "" {
-		return sample("instagram", stack, "error", "", fmt.Sprintf("rate limited (429) home:%d/%d", resp.status, len(resp.body)))
-	}
-	if region == "CN" {
-		return sample("instagram", stack, "blocked", "CN", "CN")
-	}
-	if m := reIGMuteAudio.FindStringSubmatch(resp.body); m != nil {
-		if m[1] == "true" {
-			return sample("instagram", stack, "blocked", region, "muted")
+// geminiLocFromBatch extracts the location string from a batchexecute
+// K4WWud response: the wrb.fr entry's payload is itself JSON whose
+// [0][0] is the country name. Falls back to the raw SWML_DESCRIPTION
+// marker when the line does not parse as JSON.
+func geminiLocFromBatch(body string) string {
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.Contains(line, `"K4WWud"`) {
+			continue
 		}
-		return sample("instagram", stack, "unlocked", region, "homepage")
+		var top []any
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &top) != nil {
+			continue
+		}
+		entries := top
+		if len(top) >= 3 {
+			if tag, ok := top[0].(string); ok && tag == "wrb.fr" {
+				entries = []any{top}
+			}
+		}
+		for _, entry := range entries {
+			fields, ok := entry.([]any)
+			if !ok || len(fields) < 3 {
+				continue
+			}
+			tag, _ := fields[0].(string)
+			rpc, _ := fields[1].(string)
+			if tag != "wrb.fr" || rpc != "K4WWud" {
+				continue
+			}
+			innerJSON, ok := fields[2].(string)
+			if !ok {
+				continue
+			}
+			var inner []any
+			if json.Unmarshal([]byte(innerJSON), &inner) != nil || len(inner) == 0 {
+				continue
+			}
+			first, ok := inner[0].([]any)
+			if !ok || len(first) == 0 {
+				continue
+			}
+			if loc, ok := first[0].(string); ok && strings.TrimSpace(loc) != "" {
+				return strings.TrimSpace(loc)
+			}
+		}
 	}
-	if region != "" {
-		return sample("instagram", stack, "unlocked", region, "country_code")
+	if m := reGeminiSWML.FindStringSubmatch(body); m != nil {
+		return strings.TrimSpace(m[1])
 	}
-	if resp.status == http.StatusForbidden || resp.status == http.StatusUnavailableForLegalReasons {
-		return sample("instagram", stack, "blocked", region, "blocked")
+	if m := reGeminiSWMLPlain.FindStringSubmatch(body); m != nil {
+		return strings.TrimSpace(m[1])
 	}
-	return sample("instagram", stack, "error", region, fmt.Sprintf("no audio info home:%d/%d", resp.status, len(resp.body)))
+	return ""
+}
+
+// checkGemini follows Stance-git/ip-quality's probe_ai_gemini: a
+// batchexecute K4WWud RPC yields the location country name, and the
+// /app page embeds an ISO3 code as fallback. Both requests carry the
+// CONSENT cookie and run in parallel.
+func checkGemini(client *http.Client, stack string) StreamingSample {
+	headers := map[string]string{
+		"Cookie":          geminiConsentCookie,
+		"Accept-Language": "en-US,en;q=0.9",
+	}
+	form := url.Values{"f.req": {`[[["K4WWud","[[0],[\"en-US\"]]",null,"generic"]]]`}}
+	var batchResp, appResp *streamResponse
+	var batchErr, appErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		batchResp, batchErr = streamDo(client, http.MethodPost, streamingURLs.geminiBatch,
+			"application/x-www-form-urlencoded;charset=UTF-8", []byte(form.Encode()), headers)
+	}()
+	go func() {
+		defer wg.Done()
+		appResp, appErr = streamDo(client, http.MethodGet, streamingURLs.geminiApp, "", nil, headers)
+	}()
+	wg.Wait()
+
+	loc := ""
+	batchBody, batchURL := "", ""
+	batchStatus := 0
+	if batchResp != nil {
+		batchBody = batchResp.body
+		batchStatus = batchResp.status
+		batchURL = strings.ToLower(batchResp.urlHint())
+		loc = geminiLocFromBatch(batchBody)
+	}
+	region := geminiCountryNameToISO2(loc)
+	appURL, appStatus := "", 0
+	if appResp != nil {
+		appURL = strings.ToLower(appResp.urlHint())
+		appStatus = appResp.status
+		if region == "" {
+			if m := reGeminiISO3.FindStringSubmatch(appResp.body); m != nil {
+				region = geminiISO3ToISO2[m[1]]
+			}
+		}
+	}
+	detail := loc
+	if detail == "" {
+		detail = region
+	}
+
+	if region == "CN" || strings.Contains(appURL, "google.cn") || strings.Contains(batchURL, "google.cn") {
+		return sample("gemini", stack, "blocked", "CN", "CN")
+	}
+	sorry := strings.Contains(appURL, "/sorry") || strings.Contains(batchBody, "google.com/sorry")
+	if sorry || appStatus == http.StatusTooManyRequests || batchStatus == http.StatusTooManyRequests {
+		d := "sorry"
+		if appStatus == http.StatusTooManyRequests || batchStatus == http.StatusTooManyRequests {
+			d = "rate limited (429)"
+		}
+		return sample("gemini", stack, "error", region, d)
+	}
+	if strings.Contains(appURL, "/faq") || strings.Contains(appURL, "unavailable") ||
+		strings.Contains(appURL, "support.google.com") ||
+		appStatus == http.StatusForbidden || appStatus == http.StatusUnavailableForLegalReasons {
+		if detail == "" {
+			detail = "unavailable"
+		}
+		return sample("gemini", stack, "blocked", region, detail)
+	}
+	switch region {
+	case "RU", "BY", "IR", "KP", "SY", "CU": // HK/MO supported; CN handled above
+		return sample("gemini", stack, "blocked", region, detail)
+	}
+	if loc != "" || appStatus == http.StatusOK {
+		if detail == "" {
+			detail = "app"
+		}
+		return sample("gemini", stack, "unlocked", region, detail)
+	}
+	if batchErr != nil && appErr != nil {
+		return sample("gemini", stack, "error", "", errText(batchErr))
+	}
+	if batchErr != nil {
+		return sample("gemini", stack, "error", region, errText(batchErr))
+	}
+	if appErr != nil {
+		return sample("gemini", stack, "error", region, errText(appErr))
+	}
+	return sample("gemini", stack, "error", region,
+		fmt.Sprintf("no region batch:%d app:%d", batchStatus, appStatus))
 }
 
 // checkStreamingService runs one service check on one stack.
@@ -935,8 +1160,8 @@ func checkStreamingService(service, stack string) StreamingSample {
 		return sample(service, stack, "error", region, http.StatusText(resp.status))
 	case "meta":
 		return checkMeta(client, stack)
-	case "instagram":
-		return checkInstagramAudio(client, stack)
+	case "gemini":
+		return checkGemini(client, stack)
 	}
 	return sample(service, stack, "error", "", "unknown service")
 }

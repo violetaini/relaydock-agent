@@ -2,11 +2,13 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -261,117 +263,200 @@ func TestCheckStreamingServiceIPv6WithAAAAProbesNormally(t *testing.T) {
 	}
 }
 
-func TestCheckInstagramAudioCountryCodeFallback(t *testing.T) {
+// geminiBatchBody builds a batchexecute K4WWud response whose inner
+// payload is [["<loc>","SWML_DESCRIPTION"]], like the real RPC.
+func geminiBatchBody(loc string) string {
+	inner, _ := json.Marshal([]any{[]any{loc, "SWML_DESCRIPTION"}})
+	outer, _ := json.Marshal([]any{[]any{"wrb.fr", "K4WWud", string(inner), nil, nil, nil, "generic"}})
+	return ")]}'\n\n" + string(outer)
+}
+
+type geminiCapture struct {
+	mu        sync.Mutex
+	batchForm string
+	batchCk   string
+	appCk     string
+	hits      int
+}
+
+// geminiTestServer serves the batchexecute and /app endpoints with the
+// given bodies/statuses (status 0 means 200) and points streamingURLs
+// at it. appRedirect, when set, redirects /app there instead.
+func geminiTestServer(t *testing.T, batchBody string, batchStatus int, appBody string, appStatus int, appRedirect string) (*httptest.Server, *geminiCapture) {
+	t.Helper()
+	cap := &geminiCapture{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cap.mu.Lock()
+		cap.hits++
+		cap.mu.Unlock()
+		switch {
+		case strings.Contains(r.URL.Path, "batchexecute"):
+			if r.Method != http.MethodPost {
+				t.Errorf("batchexecute method = %q, want POST", r.Method)
+			}
+			_ = r.ParseForm()
+			cap.mu.Lock()
+			cap.batchForm = r.Form.Get("f.req")
+			cap.batchCk = r.Header.Get("Cookie")
+			cap.mu.Unlock()
+			if batchStatus != 0 {
+				w.WriteHeader(batchStatus)
+			}
+			_, _ = w.Write([]byte(batchBody))
+		case r.URL.Path == "/app":
+			cap.mu.Lock()
+			cap.appCk = r.Header.Get("Cookie")
+			cap.mu.Unlock()
+			if appRedirect != "" {
+				http.Redirect(w, r, appRedirect, http.StatusFound)
+				return
+			}
+			if appStatus != 0 {
+				w.WriteHeader(appStatus)
+			}
+			_, _ = w.Write([]byte(appBody))
+		default:
+			_, _ = w.Write([]byte(appBody))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	origBatch, origApp := streamingURLs.geminiBatch, streamingURLs.geminiApp
+	streamingURLs.geminiBatch = srv.URL + "/_/BardChatUi/data/batchexecute?rpcids=K4WWud&hl=en"
+	streamingURLs.geminiApp = srv.URL + "/app?hl=en"
+	t.Cleanup(func() {
+		streamingURLs.geminiBatch, streamingURLs.geminiApp = origBatch, origApp
+	})
+	return srv, cap
+}
+
+func TestCheckGemini(t *testing.T) {
 	tests := []struct {
-		name       string
-		body       string
-		wantStatus string
-		wantRegion string
-		wantDetail string
+		name        string
+		batchBody   string
+		batchStatus int
+		appBody     string
+		appStatus   int
+		appRedirect string
+		wantStatus  string
+		wantRegion  string
+		wantDetail  string
 	}{
 		{
-			name:       "country_code only unlocked",
-			body:       `<script>"PolarisSiteData",[],{"country_code":"HK"}</script>`,
+			name:       "unlocked JP from K4WWud location",
+			batchBody:  geminiBatchBody("Japan"),
+			appBody:    `<html>gemini</html>`,
 			wantStatus: "unlocked",
-			wantRegion: "HK",
-			wantDetail: "country_code",
+			wantRegion: "JP",
+			wantDetail: "Japan",
 		},
 		{
-			name:       "country_code CN blocked",
-			body:       `<script>"PolarisSiteData",[],{"country_code":"CN"}</script>`,
+			name:       "SWML regex fallback when JSON is malformed",
+			batchBody:  `garbage "K4WWud" [[\"Singapore\",\"SWML_DESCRIPTION\"]] trailing`,
+			appBody:    `<html>gemini</html>`,
+			wantStatus: "unlocked",
+			wantRegion: "SG",
+			wantDetail: "Singapore",
+		},
+		{
+			name:       "CN blocked",
+			batchBody:  geminiBatchBody("China"),
+			appBody:    `<html>gemini</html>`,
 			wantStatus: "blocked",
 			wantRegion: "CN",
 			wantDetail: "CN",
 		},
 		{
-			name:       "bare country_code fallback",
-			body:       `<script>{"country_code":"JP"}</script>`,
+			name:       "HK unlocked",
+			batchBody:  geminiBatchBody("Hong Kong"),
+			appBody:    `<html>gemini</html>`,
 			wantStatus: "unlocked",
-			wantRegion: "JP",
-			wantDetail: "country_code",
-		},
-		{
-			name:       "mute flag wins over country_code",
-			body:       `<script>"PolarisSiteData",[],{"country_code":"HK"}</script><script>"music_consumption_info":{"should_mute_audio":true}</script>`,
-			wantStatus: "blocked",
 			wantRegion: "HK",
-			wantDetail: "muted",
+			wantDetail: "Hong Kong",
 		},
 		{
-			name:       "mute false unlocked via homepage",
-			body:       `<script>"PolarisSiteData",[],{"country_code":"US"}</script><script>"music_consumption_info":{"should_mute_audio":false}</script>`,
-			wantStatus: "unlocked",
-			wantRegion: "US",
-			wantDetail: "homepage",
+			name:       "RU blocked via ISO3",
+			batchBody:  ``,
+			appBody:    `<script>[1,2,1,200,"RUS"]</script>`,
+			wantStatus: "blocked",
+			wantRegion: "RU",
+			wantDetail: "RU",
 		},
 		{
-			name:       "no region no mute stays error",
-			body:       `<html><body>hello</body></html>`,
+			name:       "429 rate limited is error",
+			batchBody:  ``,
+			appStatus:  http.StatusTooManyRequests,
 			wantStatus: "error",
 			wantRegion: "",
-			wantDetail: "no audio info home:200/31",
+			wantDetail: "rate limited (429)",
+		},
+		{
+			name:        "sorry redirect is error",
+			batchBody:   ``,
+			appRedirect: "/sorry/index",
+			appBody:     `<html>sorry</html>`,
+			wantStatus:  "error",
+			wantRegion:  "",
+			wantDetail:  "sorry",
+		},
+		{
+			name:        "faq redirect is blocked",
+			batchBody:   geminiBatchBody("Japan"),
+			appRedirect: "/faq",
+			appBody:     `<html>faq</html>`,
+			wantStatus:  "blocked",
+			wantRegion:  "JP",
+			wantDetail:  "Japan",
+		},
+		{
+			name:       "app 403 is blocked",
+			batchBody:  geminiBatchBody("Japan"),
+			appStatus:  http.StatusForbidden,
+			wantStatus: "blocked",
+			wantRegion: "JP",
+			wantDetail: "Japan",
+		},
+		{
+			name:       "ISO3 fallback from app page",
+			batchBody:  `)]}'` + "\n\n" + `[["wrb.fr","K4WWud",null,null,null,null,"generic"]]`,
+			appBody:    `<script>["x",2,1,200,"SGP","y"]</script>`,
+			wantStatus: "unlocked",
+			wantRegion: "SG",
+			wantDetail: "SG",
+		},
+		{
+			name:       "app 200 without region unlocked",
+			batchBody:  ``,
+			appBody:    `<html>gemini</html>`,
+			wantStatus: "unlocked",
+			wantRegion: "",
+			wantDetail: "app",
+		},
+		{
+			name:        "no data is error",
+			batchBody:   ``,
+			batchStatus: http.StatusInternalServerError,
+			appStatus:   http.StatusInternalServerError,
+			wantStatus:  "error",
+			wantRegion:  "",
+			wantDetail:  "no region batch:500 app:500",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			hits := 0
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				hits++
-				if r.URL.Path != "/" {
-					t.Errorf("unexpected path %q, want homepage only", r.URL.Path)
-				}
-				_, _ = w.Write([]byte(tc.body))
-			}))
-			defer srv.Close()
-			orig := streamingURLs.igBaseURL
-			streamingURLs.igBaseURL = srv.URL
-			t.Cleanup(func() { streamingURLs.igBaseURL = orig })
-
-			got := checkInstagramAudio(srv.Client(), "ipv4")
-			if got.Status != tc.wantStatus || got.Region != tc.wantRegion || got.Detail != tc.wantDetail {
-				t.Fatalf("sample = %+v, want status=%q region=%q detail=%q", got, tc.wantStatus, tc.wantRegion, tc.wantDetail)
+			srv, cap := geminiTestServer(t, tc.batchBody, tc.batchStatus, tc.appBody, tc.appStatus, tc.appRedirect)
+			got := checkGemini(srv.Client(), "ipv4")
+			if got.Service != "gemini" || got.Status != tc.wantStatus || got.Region != tc.wantRegion || got.Detail != tc.wantDetail {
+				t.Fatalf("sample = %+v, want service=gemini status=%q region=%q detail=%q",
+					got, tc.wantStatus, tc.wantRegion, tc.wantDetail)
 			}
-			if hits != 1 {
-				t.Fatalf("server hits = %d, want exactly 1 homepage request", hits)
+			cap.mu.Lock()
+			defer cap.mu.Unlock()
+			if cap.batchForm != `[[["K4WWud","[[0],[\"en-US\"]]",null,"generic"]]]` {
+				t.Fatalf("f.req = %q, want K4WWud generic form", cap.batchForm)
+			}
+			if !strings.Contains(cap.batchCk, "CONSENT=") || !strings.Contains(cap.appCk, "CONSENT=") {
+				t.Fatalf("cookies batch=%q app=%q, want CONSENT on both", cap.batchCk, cap.appCk)
 			}
 		})
-	}
-}
-
-// Datacenter IPs get bounced to the login page for both the post and
-// the homepage; IG still embeds PolarisSiteData country_code there,
-// and that region must decide the verdict instead of "no audio info".
-func TestCheckInstagramAudioLoginPageCountryCode(t *testing.T) {
-	loginBody := `<script>"PolarisSiteData",[],{"country_code":"HK"}</script><form>login</form>`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/accounts/login") {
-			_, _ = w.Write([]byte(loginBody))
-			return
-		}
-		http.Redirect(w, r, "/accounts/login/?next="+r.URL.Path, http.StatusFound)
-	}))
-	defer srv.Close()
-	orig := streamingURLs.igBaseURL
-	streamingURLs.igBaseURL = srv.URL
-	t.Cleanup(func() { streamingURLs.igBaseURL = orig })
-
-	got := checkInstagramAudio(srv.Client(), "ipv4")
-	if got.Status != "unlocked" || got.Region != "HK" || got.Detail != "country_code" {
-		t.Fatalf("sample = %+v, want unlocked HK country_code", got)
-	}
-}
-
-func TestCheckInstagramAudioRateLimited(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusTooManyRequests)
-	}))
-	defer srv.Close()
-	orig := streamingURLs.igBaseURL
-	streamingURLs.igBaseURL = srv.URL
-	t.Cleanup(func() { streamingURLs.igBaseURL = orig })
-
-	got := checkInstagramAudio(srv.Client(), "ipv4")
-	if got.Status != "error" || !strings.Contains(got.Detail, "rate limited (429)") {
-		t.Fatalf("sample = %+v, want error rate limited (429)", got)
 	}
 }
