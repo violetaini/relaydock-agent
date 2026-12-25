@@ -117,6 +117,10 @@ func NewOutboundHandler(ctx context.Context, config *OutboundConfig) (*OutboundH
 			udpPorts = append(udpPorts, int(p))
 		}
 	}
+	quicCC := config.QuicCc
+	if quicCC == "" {
+		quicCC = "bbr"
+	}
 	cli, err := client.New(client.Config{
 		Server:             config.Server,
 		ServerName:         config.ServerName,
@@ -129,7 +133,7 @@ func NewOutboundHandler(ctx context.Context, config *OutboundConfig) (*OutboundH
 		MaxPoolSize:        int(config.MaxPoolSize),
 		Autoscaler:         scaler,
 		InsecureSkipVerify: config.AllowInsecure,
-		QUICCC:             config.QuicCc,
+		QUICCC:             quicCC,
 		FECMode:            config.FecMode,
 		HARQ:               config.Harq,
 		Calibrate:          config.Calibrate,

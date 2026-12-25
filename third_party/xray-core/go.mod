@@ -88,3 +88,5 @@ require (
 )
 
 replace github.com/AFK-in-RL/tsubasa => ../tsubasa
+
+replace github.com/quic-go/quic-go => ../quic-go

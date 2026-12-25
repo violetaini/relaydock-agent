@@ -160,8 +160,11 @@ func (c *ChitandaInboundConfig) Build() (proto.Message, error) {
 		calibrate = *c.Calibrate
 	}
 	quicCC := strings.ToLower(strings.TrimSpace(c.QUICCC))
+	if quicCC == "" {
+		quicCC = "bbr"
+	}
 	switch quicCC {
-	case "", "bbr", "cubic":
+	case "bbr", "cubic":
 	default:
 		return nil, fmt.Errorf("chitanda: unsupported quic_cc %q (expected bbr or cubic)", quicCC)
 	}
@@ -261,6 +264,15 @@ func (c *ChitandaOutboundConfig) Build() (proto.Message, error) {
 	if c.Calibrate != nil {
 		calibrate = *c.Calibrate
 	}
+	quicCC := strings.ToLower(strings.TrimSpace(c.QUICCC))
+	if quicCC == "" {
+		quicCC = "bbr"
+	}
+	switch quicCC {
+	case "bbr", "cubic":
+	default:
+		return nil, fmt.Errorf("chitanda: unsupported quic_cc %q (expected bbr or cubic)", quicCC)
+	}
 	return &chitanda.OutboundConfig{
 		Server:           c.Server,
 		ServerName:       c.ServerName,
@@ -275,7 +287,7 @@ func (c *ChitandaOutboundConfig) Build() (proto.Message, error) {
 		Cooldown:         c.Cooldown,
 		ServerId:         sid,
 		AllowInsecure:    c.AllowInsecure || c.AllowInsecureCamel,
-		QuicCc:           strings.ToLower(strings.TrimSpace(c.QUICCC)),
+		QuicCc:           quicCC,
 		FecMode:          fecMode,
 		Harq:             harq,
 		Calibrate:        calibrate,

@@ -67,6 +67,9 @@ func NewInboundHandler(ctx context.Context, config *InboundConfig) (*InboundHand
 	default:
 		return nil, fmt.Errorf("chitanda: unsupported transport %q", config.Transport)
 	}
+	if config.QuicCc == "" {
+		config.QuicCc = "bbr"
+	}
 	var serverUsers []server.UserKey
 	if len(config.Users) > 0 {
 		serverUsers = make([]server.UserKey, 0, len(config.Users))

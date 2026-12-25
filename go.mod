@@ -68,3 +68,5 @@ require (
 replace github.com/xtls/xray-core => ./third_party/xray-core
 
 replace github.com/AFK-in-RL/tsubasa => ./third_party/tsubasa
+
+replace github.com/quic-go/quic-go => ./third_party/quic-go
