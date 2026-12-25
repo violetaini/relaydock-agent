@@ -231,7 +231,7 @@ func NewInboundHandler(ctx context.Context, config *InboundConfig) (*InboundHand
 		tcpTLSConfig = tlsConfig.Clone()
 		tcpTLSConfig.NextProtos = []string{"h2", "http/1.1"}
 		vconn = newVirtualPacketConn()
-		h3Server = server.NewHTTP3Server(srv, tlsConfig, 0)
+		h3Server = server.NewHTTP3ServerWithCC(srv, tlsConfig, 0, config.QuicCc)
 		h3Server.ConnContext = func(ctx context.Context, conn *quic.Conn) context.Context {
 			return vconn.connectionContext(ctx, conn.RemoteAddr())
 		}

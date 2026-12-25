@@ -183,6 +183,7 @@ type Config struct {
 	EnableStreamResetPartialDelivery bool
 
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
+	congestionControl string
 }
 
 // ClientInfo contains information about an incoming connection attempt.

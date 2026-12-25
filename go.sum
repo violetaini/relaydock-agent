@@ -84,6 +84,8 @@ github.com/violetaini/chitanda v1.19.37-0.20261225075950-a69666c06dd3 h1:HjemJG1
 github.com/violetaini/chitanda v1.19.37-0.20261225075950-a69666c06dd3/go.mod h1:e4wO0ioBEX+3iCg2RUebI35EmN0mzvQA1s/QN8lC+bc=
 github.com/violetaini/chitanda v1.19.37-0.20261225090006-2c33edc04eb6 h1:QN/eMFjvVkdUxOlte68hAdxNSVheFqHHFWFWeiBB1SQ=
 github.com/violetaini/chitanda v1.19.37-0.20261225090006-2c33edc04eb6/go.mod h1:e4wO0ioBEX+3iCg2RUebI35EmN0mzvQA1s/QN8lC+bc=
+github.com/violetaini/chitanda v1.19.37-0.20261225134725-85070fe3c702 h1:Eu6jLjwnyhmnrA3fyATT86QhmNizkJt47I/3yM8ctEw=
+github.com/violetaini/chitanda v1.19.37-0.20261225134725-85070fe3c702/go.mod h1:e4wO0ioBEX+3iCg2RUebI35EmN0mzvQA1s/QN8lC+bc=
 github.com/vishvananda/netlink v1.3.1 h1:3AEMt62VKqz90r0tmNhog0r/PpWKmrEShJU0wJW6bV0=
 github.com/vishvananda/netlink v1.3.1/go.mod h1:ARtKouGSTGchR8aMwmkzC0qiNPrrWO5JS/XMVl45+b4=
 github.com/vishvananda/netns v0.0.5 h1:DfiHV+j8bA32MFM7bfEunvT8IAqQ/NzSJHtcmW5zdEY=

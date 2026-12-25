@@ -22,7 +22,26 @@ func NewDefaultSender(
 	reno bool,
 	qlogger qlogwriter.Recorder,
 ) SendAlgorithmWithDebugInfos {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("CHITANDA_QUIC_CC")), "cubic") {
+	return NewSenderForCC("", clock, rttStats, connStats, initialMaxDatagramSize, reno, qlogger)
+}
+
+// NewSenderForCC selects a per-connection congestion controller ("bbr" or
+// "cubic"). When cc is empty, it falls back to CHITANDA_QUIC_CC and defaults
+// to BBR.
+func NewSenderForCC(
+	cc string,
+	clock Clock,
+	rttStats *utils.RTTStats,
+	connStats *utils.ConnectionStats,
+	initialMaxDatagramSize protocol.ByteCount,
+	reno bool,
+	qlogger qlogwriter.Recorder,
+) SendAlgorithmWithDebugInfos {
+	mode := strings.ToLower(strings.TrimSpace(cc))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(os.Getenv("CHITANDA_QUIC_CC")))
+	}
+	if mode == "cubic" {
 		return NewCubicSender(clock, rttStats, connStats, initialMaxDatagramSize, reno, qlogger)
 	}
 	return NewBBRSender(clock, rttStats, connStats, initialMaxDatagramSize, qlogger)

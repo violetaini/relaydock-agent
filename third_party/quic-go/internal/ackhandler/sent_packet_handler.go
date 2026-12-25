@@ -90,6 +90,7 @@ type sentPacketHandler struct {
 	bytesInFlight protocol.ByteCount
 
 	congestion congestion.SendAlgorithmWithDebugInfos
+	congestionControl string
 	rttStats   *utils.RTTStats
 	connStats  *utils.ConnectionStats
 
@@ -129,7 +130,36 @@ func NewSentPacketHandler(
 	qlogger qlogwriter.Recorder,
 	logger utils.Logger,
 ) SentPacketHandler {
-	congestion := congestion.NewDefaultSender(
+	return NewSentPacketHandlerWithCC(
+		initialPN,
+		initialMaxDatagramSize,
+		rttStats,
+		connStats,
+		clientAddressValidated,
+		enableECN,
+		ignorePacketsBelow,
+		pers,
+		qlogger,
+		logger,
+		"",
+	)
+}
+
+func NewSentPacketHandlerWithCC(
+	initialPN protocol.PacketNumber,
+	initialMaxDatagramSize protocol.ByteCount,
+	rttStats *utils.RTTStats,
+	connStats *utils.ConnectionStats,
+	clientAddressValidated bool,
+	enableECN bool,
+	ignorePacketsBelow func(protocol.PacketNumber),
+	pers protocol.Perspective,
+	qlogger qlogwriter.Recorder,
+	logger utils.Logger,
+	congestionControl string,
+) SentPacketHandler {
+	congestion := congestion.NewSenderForCC(
+		congestionControl,
 		congestion.DefaultClock{},
 		rttStats,
 		connStats,
@@ -148,6 +178,7 @@ func NewSentPacketHandler(
 		rttStats:                       rttStats,
 		connStats:                      connStats,
 		congestion:                     congestion,
+		congestionControl:              congestionControl,
 		ignorePacketsBelow:             ignorePacketsBelow,
 		perspective:                    pers,
 		qlogger:                        qlogger,
@@ -1131,7 +1162,8 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.appDataPackets.history.PathProbes() {
 		h.appDataPackets.history.RemovePathProbe(pn)
 	}
-	h.congestion = congestion.NewDefaultSender(
+	h.congestion = congestion.NewSenderForCC(
+		h.congestionControl,
 		congestion.DefaultClock{},
 		h.rttStats,
 		h.connStats,
