@@ -3,7 +3,7 @@
 # Build: docker build -t relaydock-agent:test .
 
 # ─── Stage 1: backend builder ───
-FROM golang:1.26-bookworm AS builder
+FROM golang:1.27-bookworm AS builder
 
 # 多架构:GitHub Actions buildx 会注入 TARGETOS/TARGETARCH
 ARG TARGETOS
