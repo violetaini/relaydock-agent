@@ -31,6 +31,14 @@ type ChitandaInboundConfig struct {
 	KeyFile       string          `json:"key_file"`
 	KeyFileCamel  string          `json:"keyFile"`
 	Users         []*ChitandaUser `json:"users"`
+	QUICCC        string          `json:"quic_cc"`
+	FECMode       string          `json:"fec_mode"`
+	FEC           string          `json:"fec"`
+	HARQ          *bool           `json:"harq"`
+	Calibrate     *bool           `json:"calibrate"`
+	QUICLook      bool            `json:"quic_look"`
+	LookTarget    string          `json:"look_target"`
+	Cipher        string          `json:"cipher"`
 }
 
 // InheritTLS reuses an explicitly configured Xray server certificate for the
@@ -139,6 +147,35 @@ func (c *ChitandaInboundConfig) Build() (proto.Message, error) {
 	if (certFile == "") != (keyFile == "") {
 		return nil, fmt.Errorf("chitanda: cert_file and key_file must be supplied together")
 	}
+	fecMode := strings.ToLower(strings.TrimSpace(c.FECMode))
+	if fecMode == "" {
+		fecMode = strings.ToLower(strings.TrimSpace(c.FEC))
+	}
+	harq := false
+	if c.HARQ != nil {
+		harq = *c.HARQ
+	}
+	calibrate := false
+	if c.Calibrate != nil {
+		calibrate = *c.Calibrate
+	}
+	quicCC := strings.ToLower(strings.TrimSpace(c.QUICCC))
+	switch quicCC {
+	case "", "bbr", "cubic":
+	default:
+		return nil, fmt.Errorf("chitanda: unsupported quic_cc %q (expected bbr or cubic)", quicCC)
+	}
+	switch fecMode {
+	case "", "auto", "on", "off":
+	default:
+		return nil, fmt.Errorf("chitanda: unsupported fec_mode %q (expected auto, on, or off)", fecMode)
+	}
+	cipherName := strings.ToLower(strings.TrimSpace(c.Cipher))
+	switch cipherName {
+	case "", "xchacha20-poly1305", "aes-256-gcm":
+	default:
+		return nil, fmt.Errorf("chitanda: unsupported cipher %q", cipherName)
+	}
 	return &chitanda.InboundConfig{
 		Psk:        c.PSK,
 		Path:       c.Path,
@@ -150,6 +187,13 @@ func (c *ChitandaInboundConfig) Build() (proto.Message, error) {
 		CertFile:   certFile,
 		KeyFile:    keyFile,
 		Users:      protoUsers,
+		QuicCc:     quicCC,
+		FecMode:    fecMode,
+		Harq:       harq,
+		Calibrate:  calibrate,
+		QuicLook:   c.QUICLook,
+		LookTarget: strings.TrimSpace(c.LookTarget),
+		Cipher:     cipherName,
 	}, nil
 }
 
@@ -168,8 +212,17 @@ type ChitandaOutboundConfig struct {
 	ServerID           string `json:"server_id"`
 	ServerId           string `json:"serverId"`
 	ServerHyphen       string `json:"server-id"`
-	AllowInsecure      bool   `json:"allow_insecure"`
-	AllowInsecureCamel bool   `json:"allowInsecure"`
+	AllowInsecure      bool    `json:"allow_insecure"`
+	AllowInsecureCamel bool    `json:"allowInsecure"`
+	QUICCC             string  `json:"quic_cc"`
+	FECMode            string  `json:"fec_mode"`
+	FEC                string  `json:"fec"`
+	HARQ               *bool   `json:"harq"`
+	Calibrate          *bool   `json:"calibrate"`
+	QUICLook           bool    `json:"quic_look"`
+	LookName           string  `json:"look_name"`
+	Cipher             string  `json:"cipher"`
+	UDPPorts           []int32 `json:"udp_ports"`
 }
 
 func (c *ChitandaOutboundConfig) Build() (proto.Message, error) {
@@ -196,6 +249,18 @@ func (c *ChitandaOutboundConfig) Build() (proto.Message, error) {
 	if sid == "" {
 		sid = c.ServerHyphen
 	}
+	fecMode := strings.ToLower(strings.TrimSpace(c.FECMode))
+	if fecMode == "" {
+		fecMode = strings.ToLower(strings.TrimSpace(c.FEC))
+	}
+	harq := false
+	if c.HARQ != nil {
+		harq = *c.HARQ
+	}
+	calibrate := false
+	if c.Calibrate != nil {
+		calibrate = *c.Calibrate
+	}
 	return &chitanda.OutboundConfig{
 		Server:           c.Server,
 		ServerName:       c.ServerName,
@@ -210,5 +275,13 @@ func (c *ChitandaOutboundConfig) Build() (proto.Message, error) {
 		Cooldown:         c.Cooldown,
 		ServerId:         sid,
 		AllowInsecure:    c.AllowInsecure || c.AllowInsecureCamel,
+		QuicCc:           strings.ToLower(strings.TrimSpace(c.QUICCC)),
+		FecMode:          fecMode,
+		Harq:             harq,
+		Calibrate:        calibrate,
+		QuicLook:         c.QUICLook,
+		LookName:         strings.TrimSpace(c.LookName),
+		Cipher:           strings.ToLower(strings.TrimSpace(c.Cipher)),
+		UdpPorts:         c.UDPPorts,
 	}, nil
 }

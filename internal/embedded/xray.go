@@ -222,6 +222,13 @@ func (e *EmbeddedXray) IsRunning() bool {
 	return e.instance != nil
 }
 
+// Instance returns the active embedded Xray core instance, or nil when stopped.
+func (e *EmbeddedXray) Instance() *core.Instance {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.instance
+}
+
 func (e *EmbeddedXray) GetLimiter() *limiter.Limiter {
 	e.mu.RLock()
 	defer e.mu.RUnlock()

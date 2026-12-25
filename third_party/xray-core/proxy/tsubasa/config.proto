@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package xray.proxy.tsubasa;
+option csharp_namespace = "Xray.Proxy.Tsubasa";
+option go_package = "github.com/xtls/xray-core/proxy/tsubasa";
+option java_package = "com.xray.proxy.tsubasa";
+option java_multiple_files = true;
+
+message Account {
+  string password = 1;
+}
+
+message User {
+  string email = 1;
+  string password = 2;
+  uint32 level = 3;
+}
+
+message InboundConfig {
+  string password = 1;
+  repeated User users = 2;
+  string look = 3;
+  string look_target = 4;
+  bool obfs = 5;
+  string obfs_prefix = 6;
+  bool fec = 7;
+  bool harq = 8;
+  bool reorder = 9;
+  uint32 window_lo = 10;
+  uint32 window_hi = 11;
+  uint32 max_wire = 12;
+  string policy = 13;
+  int64 max_rate = 14;
+  uint32 idle_seconds = 15;
+  bool no_tail_repair = 16;
+}
+
+message OutboundConfig {
+  string server = 1;
+  repeated string servers = 2;
+  string password = 3;
+  string look = 4;
+  string look_name = 5;
+  bool obfs = 6;
+  string obfs_prefix = 7;
+  bool fec = 8;
+  bool harq = 9;
+  bool reorder = 10;
+  bool calibrate = 11;
+  bool cc = 12;
+  uint32 paths = 13;
+  uint32 hop_seconds = 14;
+  uint32 window_lo = 15;
+  uint32 window_hi = 16;
+  uint32 max_wire = 17;
+  string policy = 18;
+  int64 max_rate = 19;
+  bool no_tail_repair = 20;
+}

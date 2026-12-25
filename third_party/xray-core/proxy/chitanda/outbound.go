@@ -111,6 +111,12 @@ func NewOutboundHandler(ctx context.Context, config *OutboundConfig) (*OutboundH
 		scaler = autoscaler.New(scalerCfg)
 	}
 
+	udpPorts := make([]int, 0, len(config.UdpPorts))
+	for _, p := range config.UdpPorts {
+		if p >= 1 && p <= 65535 {
+			udpPorts = append(udpPorts, int(p))
+		}
+	}
 	cli, err := client.New(client.Config{
 		Server:             config.Server,
 		ServerName:         config.ServerName,
@@ -123,6 +129,14 @@ func NewOutboundHandler(ctx context.Context, config *OutboundConfig) (*OutboundH
 		MaxPoolSize:        int(config.MaxPoolSize),
 		Autoscaler:         scaler,
 		InsecureSkipVerify: config.AllowInsecure,
+		QUICCC:             config.QuicCc,
+		FECMode:            config.FecMode,
+		HARQ:               config.Harq,
+		Calibrate:          config.Calibrate,
+		QUICLook:           config.QuicLook,
+		LookName:           config.LookName,
+		Cipher:             config.Cipher,
+		UDPPorts:           udpPorts,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dest, err := xnet.ParseDestination(network + ":" + addr)
 			if err != nil {

@@ -33,6 +33,7 @@ func RegisterChildRoutes(mux *http.ServeMux, apiHandler *APIHandler, manageHandl
 	mux.HandleFunc(constants.PathChildScan, manageHandler.HandleScan)
 	mux.HandleFunc(constants.PathChildDomainProbe, manageHandler.HandleDomainLatencyProbe)
 	mux.HandleFunc(constants.PathChildLimiter, manageHandler.HandleLimiter)
+	mux.HandleFunc("/api/protocol-telemetry", manageHandler.HandleProtocolTelemetry)
 	mux.HandleFunc(constants.PathChildAgentUpgradeStream, manageHandler.HandleAgentUpgradeStream)
 	if util.IsPortableAgent() {
 		return

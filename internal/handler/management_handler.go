@@ -2914,7 +2914,7 @@ func mergeInboundClients(dst, src map[string]interface{}) {
 	switch strings.ToLower(proto) {
 	case "vless", "vmess", "trojan", "shadowsocks", "hysteria":
 		arrKey = "clients"
-	case "anytls", "mieru", "chitanda":
+	case "anytls", "mieru", "chitanda", "tsubasa":
 		arrKey = "users"
 	case "socks", "http":
 		arrKey = "accounts"
@@ -3745,7 +3745,7 @@ func (h *ManageHandler) manageInboundClient(w http.ResponseWriter, ctx context.C
 	switch strings.ToLower(protocol) {
 	case "vless", "vmess", "trojan", "shadowsocks", "hysteria":
 		arrKey = "clients"
-	case "anytls", "mieru", "chitanda":
+	case "anytls", "mieru", "chitanda", "tsubasa":
 		arrKey = "users"
 	case "socks", "http":
 		arrKey = "accounts"
@@ -4174,7 +4174,7 @@ func matchClientCredential(a, b map[string]interface{}, protocol string) bool {
 	switch strings.ToLower(protocol) {
 	case "vless", "vmess":
 		primaryKey = "id"
-	case "trojan", "shadowsocks", "anytls":
+	case "trojan", "shadowsocks", "anytls", "tsubasa":
 		primaryKey = "password"
 	case "mieru":
 		primaryKey = "username"

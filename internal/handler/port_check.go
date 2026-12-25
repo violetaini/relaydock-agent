@@ -223,7 +223,7 @@ func inboundMatchesPort(raw interface{}, target int) bool {
 func inboundConfigNetworks(inbound map[string]interface{}) []string {
 	protocol, _ := inbound["protocol"].(string)
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
-	case "hysteria", "hysteria2", "wireguard":
+	case "hysteria", "hysteria2", "wireguard", "tsubasa":
 		return []string{"udp"}
 	case "chitanda":
 		return []string{"tcp", "udp"}

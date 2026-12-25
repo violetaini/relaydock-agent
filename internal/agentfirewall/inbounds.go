@@ -43,15 +43,17 @@ func RulesFromReader(reader io.Reader) ([]PortRule, error) {
 		if !isPublicInbound(inbound) {
 			continue
 		}
-		port, ok, err := inboundPort(inbound["port"])
+		ports, err := inboundPorts(inbound["port"])
 		if err != nil {
 			return nil, fmt.Errorf("inbound %d: %w", index, err)
 		}
-		if !ok {
+		if len(ports) == 0 {
 			continue
 		}
 		for _, protocol := range inboundTransports(inbound) {
-			unique[PortRule{Protocol: protocol, Port: port}] = struct{}{}
+			for _, port := range ports {
+				unique[PortRule{Protocol: protocol, Port: port}] = struct{}{}
+			}
 		}
 	}
 
@@ -84,6 +86,52 @@ func isPublicInbound(inbound map[string]interface{}) bool {
 	}
 	ip := net.ParseIP(strings.Split(listen, "%")[0])
 	return ip == nil || !ip.IsLoopback()
+}
+
+func inboundPorts(raw interface{}) ([]uint16, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if s, ok := raw.(string); ok {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil, nil
+		}
+		if strings.ContainsAny(s, ",-") {
+			var out []uint16
+			for _, seg := range strings.Split(s, ",") {
+				seg = strings.TrimSpace(seg)
+				if seg == "" {
+					continue
+				}
+				if loStr, hiStr, isRange := strings.Cut(seg, "-"); isRange {
+					lo, err1 := strconv.ParseInt(strings.TrimSpace(loStr), 10, 32)
+					hi, err2 := strconv.ParseInt(strings.TrimSpace(hiStr), 10, 32)
+					if err1 != nil || err2 != nil || lo < 1 || hi > 65535 || lo > hi {
+						return nil, fmt.Errorf("unsupported listening port range %q", seg)
+					}
+					if hi-lo > 1024 {
+						return nil, fmt.Errorf("listening port range %q exceeds maximum span", seg)
+					}
+					for p := lo; p <= hi; p++ {
+						out = append(out, uint16(p))
+					}
+					continue
+				}
+				parsed, err := strconv.ParseInt(seg, 10, 32)
+				if err != nil || parsed < 1 || parsed > 65535 {
+					return nil, fmt.Errorf("unsupported listening port %q", seg)
+				}
+				out = append(out, uint16(parsed))
+			}
+			return out, nil
+		}
+	}
+	port, ok, err := inboundPort(raw)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return []uint16{port}, nil
 }
 
 func inboundPort(raw interface{}) (uint16, bool, error) {
@@ -125,7 +173,7 @@ func inboundTransports(inbound map[string]interface{}) []string {
 	switch protocol {
 	case "chitanda":
 		return []string{"tcp", "udp"}
-	case "wireguard", "hysteria", "hysteria2", "hy2":
+	case "wireguard", "hysteria", "hysteria2", "hy2", "tsubasa":
 		return []string{"udp"}
 	case "dokodemo-door", "tunnel":
 		return parseNetworkList(stringValue(settings["network"]), "tcp")

@@ -189,9 +189,17 @@ func NewInboundHandler(ctx context.Context, config *InboundConfig) (*InboundHand
 	var userReplays []udpReplayRegistry
 	inCtx, inCancel := context.WithCancel(context.Background())
 	if config.Transport == "stream" || config.Transport == "h1" || config.Transport == "plain-h1" {
+		v3Opts := server.PlainUDPV3Options{
+			QUICLook:   config.QuicLook,
+			LookTarget: config.LookTarget,
+			FECMode:    config.FecMode,
+			HARQ:       config.Harq,
+			Calibrate:  config.Calibrate,
+			Cipher:     config.Cipher,
+		}
 		userCodecs = make([]*server.PlainUDPCodec, 0, len(serverUsers))
 		for _, u := range serverUsers {
-			codec, err := server.NewPlainUDPCodec(u.PSK, config.ServerId)
+			codec, err := server.NewPlainUDPCodecWithOptions(u.PSK, config.ServerId, v3Opts)
 			if err != nil {
 				_ = replays.Close()
 				inCancel()
@@ -503,12 +511,45 @@ func (h *InboundHandler) forwardPlainUDPPackets(ctx context.Context, routes *udp
 			continue
 		}
 		now := time.Now()
-		matchedIdx, sessionID, targetAddr, rawData, timestamp, seq, err := server.DecodeClientPacketMulti(h.userCodecs, packet.Bytes(), now)
+		matchedIdx := -1
+		var sessionID, timestamp, seq uint64
+		var targetAddr string
+		var rawData, reply []byte
+		var handled bool
+		var err error
+		if h.config.QuicLook || h.config.Calibrate || h.config.FecMode != "" || h.config.Cipher != "" {
+			for idx, uc := range h.userCodecs {
+				if uc == nil {
+					continue
+				}
+				r, hd, sID, tAddr, pLoad, ts, sNum, herr := uc.HandleClientWireV3(packet.Bytes(), now)
+				if herr == nil {
+					matchedIdx, reply, handled, sessionID, targetAddr, rawData, timestamp, seq = idx, r, hd, sID, tAddr, pLoad, ts, sNum
+					break
+				}
+			}
+			if matchedIdx < 0 {
+				err = fmt.Errorf("chitanda: undecodable wire v3 packet")
+			}
+		} else {
+			matchedIdx, sessionID, targetAddr, rawData, timestamp, seq, err = server.DecodeClientPacketMulti(h.userCodecs, packet.Bytes(), now)
+		}
 		// The decoder returns an owned plaintext copy. Release the outer
 		// ciphertext before any potentially blocking routing/target write.
 		packet.Release()
 		packets[i] = nil
-		if err != nil || matchedIdx < 0 || matchedIdx >= len(h.userReplays) || !h.userReplays[matchedIdx].accept(sessionID, seq, now, timestamp) {
+		if err != nil || matchedIdx < 0 || matchedIdx >= len(h.userReplays) {
+			continue
+		}
+		if len(reply) > 0 {
+			routes.writes.Lock()
+			_, _ = routes.outer.Write(reply)
+			routes.writes.Unlock()
+		}
+		if handled {
+			continue
+		}
+		if !h.userReplays[matchedIdx].accept(sessionID, seq, now, timestamp) {
 			continue
 		}
 
