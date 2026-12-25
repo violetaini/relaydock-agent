@@ -481,10 +481,46 @@ func (h *InboundHandler) handleUDP(ctx context.Context, conn stat.Connection, di
 	routes := newUDPRoutes(ctx, dispatcher, userCodecs, conn, h.dialICMP)
 	defer routes.Close()
 
+	var localSessions sync.Map // uint64 sessionID -> int userIndex
+	fecCtx, fecCancel := context.WithCancel(ctx)
+	fecDone := make(chan struct{})
+	go func() {
+		defer close(fecDone)
+		ticker := time.NewTicker(15 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-fecCtx.Done():
+				return
+			case now := <-ticker.C:
+				localSessions.Range(func(k, v any) bool {
+					sid := k.(uint64)
+					ui := v.(int)
+					if ui < 0 || ui >= len(userCodecs) || userCodecs[ui] == nil {
+						return true
+					}
+					pkts := userCodecs[ui].FlushIdleFECForSession(sid, now)
+					if len(pkts) > 0 {
+						routes.writes.Lock()
+						for _, wire := range pkts {
+							_, _ = routes.outer.Write(wire)
+						}
+						routes.writes.Unlock()
+					}
+					return true
+				})
+			}
+		}
+	}()
+	defer func() {
+		fecCancel()
+		<-fecDone
+	}()
+
 	reader := newFullPacketReader(conn)
 	for {
 		packets, readErr := reader.ReadMultiBuffer()
-		h.forwardPlainUDPPackets(ctx, routes, packets)
+		h.forwardPlainUDPPackets(ctx, routes, packets, &localSessions)
 		if readErr != nil {
 			return readErr
 		}
@@ -502,7 +538,7 @@ func (h *InboundHandler) feedH3Packets(packets buf.MultiBuffer, remote net.Addr)
 	}
 }
 
-func (h *InboundHandler) forwardPlainUDPPackets(ctx context.Context, routes *udpRoutes, packets buf.MultiBuffer) {
+func (h *InboundHandler) forwardPlainUDPPackets(ctx context.Context, routes *udpRoutes, packets buf.MultiBuffer, localSessions ...*sync.Map) {
 	defer buf.ReleaseMulti(packets)
 	for i, packet := range packets {
 		if packet == nil {
@@ -540,10 +576,23 @@ func (h *InboundHandler) forwardPlainUDPPackets(ctx context.Context, routes *udp
 		if err != nil || matchedIdx < 0 || matchedIdx >= len(h.userReplays) {
 			continue
 		}
+		if len(localSessions) > 0 && localSessions[0] != nil {
+			localSessions[0].Store(sessionID, matchedIdx)
+		}
 		if len(reply) > 0 {
 			routes.writes.Lock()
 			_, _ = routes.outer.Write(reply)
 			routes.writes.Unlock()
+		}
+		if matchedIdx >= 0 && matchedIdx < len(h.userCodecs) && h.userCodecs[matchedIdx] != nil {
+			extras := h.userCodecs[matchedIdx].DrainSessionReplies(sessionID)
+			if len(extras) > 0 {
+				routes.writes.Lock()
+				for _, ex := range extras {
+					_, _ = routes.outer.Write(ex)
+				}
+				routes.writes.Unlock()
+			}
 		}
 		if handled {
 			continue
@@ -552,28 +601,38 @@ func (h *InboundHandler) forwardPlainUDPPackets(ctx context.Context, routes *udp
 			continue
 		}
 
-		if strings.HasPrefix(targetAddr, "icmp:") {
-			_ = routes.WriteICMP(ctx, matchedIdx, sessionID, targetAddr, rawData)
-			continue
+		dispatchOne := func(tAddr string, data []byte) {
+			if strings.HasPrefix(tAddr, "icmp:") {
+				_ = routes.WriteICMP(ctx, matchedIdx, sessionID, tAddr, data)
+				return
+			}
+			dest, derr := xnet.ParseDestination("udp:" + tAddr)
+			if derr != nil {
+				return
+			}
+			copyInbound := session.Inbound{Tag: "chitanda-inbound"}
+			if inbound := session.InboundFromContext(ctx); inbound != nil {
+				copyInbound = *inbound
+				if copyInbound.Tag == "" {
+					copyInbound.Tag = "chitanda-inbound"
+				}
+			}
+			if matchedIdx >= 0 && matchedIdx < len(h.users) && h.users[matchedIdx].Email != "" {
+				copyInbound.User = &protocol.MemoryUser{
+					Email: h.users[matchedIdx].Email,
+					Level: h.users[matchedIdx].Level,
+				}
+			}
+			packetCtx := session.ContextWithInbound(ctx, &copyInbound)
+			_ = routes.Write(packetCtx, matchedIdx, sessionID, dest, data)
 		}
-
-		dest, err := xnet.ParseDestination("udp:" + targetAddr)
-		if err != nil {
-			continue
-		}
-
-		copyInbound := session.Inbound{Tag: "chitanda-inbound"}
-		if inbound := session.InboundFromContext(ctx); inbound != nil {
-			copyInbound = *inbound
-			if copyInbound.Tag == "" {
-				copyInbound.Tag = "chitanda-inbound"
+		dispatchOne(targetAddr, rawData)
+		if matchedIdx >= 0 && matchedIdx < len(h.userCodecs) && h.userCodecs[matchedIdx] != nil {
+			recTargets, recPayloads := h.userCodecs[matchedIdx].DrainSessionRecovered(sessionID)
+			for ri := range recTargets {
+				dispatchOne(recTargets[ri], recPayloads[ri])
 			}
 		}
-		if matchedIdx < len(h.users) && h.users[matchedIdx].Email != "" {
-			copyInbound.User = &protocol.MemoryUser{Email: h.users[matchedIdx].Email, Level: h.users[matchedIdx].Level}
-		}
-		packetCtx := session.ContextWithInbound(ctx, &copyInbound)
-		_ = routes.Write(packetCtx, matchedIdx, sessionID, dest, rawData)
 	}
 }
 

@@ -394,12 +394,16 @@ func (r *udpRoutes) receive(key udpRouteKey, entry *udpRoute) {
 			return
 		}
 		entry.last.Store(time.Now().UnixNano())
-		encoded, err := codec.EncodeServerPacketForSession(key.session, from.String(), buffer[:n], time.Now())
+		pkts, err := codec.EncodeServerPacketsForSession(key.session, from.String(), buffer[:n], time.Now())
 		if err != nil {
 			continue
 		}
 		r.writes.Lock()
-		_, err = r.outer.Write(encoded)
+		for _, encoded := range pkts {
+			if _, err = r.outer.Write(encoded); err != nil {
+				break
+			}
+		}
 		r.writes.Unlock()
 		if err != nil {
 			return
@@ -433,12 +437,16 @@ func (r *udpRoutes) receiveICMP(key udpRouteKey, entry *icmpRoute) {
 			continue
 		}
 		entry.last.Store(time.Now().UnixNano())
-		encoded, err := codec.EncodeServerPacketForSession(key.session, "icmp:"+entry.target.String(), payload, time.Now())
+		pkts, err := codec.EncodeServerPacketsForSession(key.session, "icmp:"+entry.target.String(), payload, time.Now())
 		if err != nil {
 			continue
 		}
 		r.writes.Lock()
-		_, err = r.outer.Write(encoded)
+		for _, encoded := range pkts {
+			if _, err = r.outer.Write(encoded); err != nil {
+				break
+			}
+		}
 		r.writes.Unlock()
 		if err != nil {
 			return
