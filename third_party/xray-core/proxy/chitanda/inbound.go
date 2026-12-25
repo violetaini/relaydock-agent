@@ -520,22 +520,18 @@ func (h *InboundHandler) forwardPlainUDPPackets(ctx context.Context, routes *udp
 		var rawData, reply []byte
 		var handled bool
 		var err error
-		if h.config.QuicLook || h.config.Calibrate || h.config.FecMode != "" || h.config.Cipher != "" {
-			for idx, uc := range h.userCodecs {
-				if uc == nil {
-					continue
-				}
-				r, hd, sID, tAddr, pLoad, ts, sNum, herr := uc.HandleClientWireV3(packet.Bytes(), now)
-				if herr == nil {
-					matchedIdx, reply, handled, sessionID, targetAddr, rawData, timestamp, seq = idx, r, hd, sID, tAddr, pLoad, ts, sNum
-					break
-				}
+		for idx, uc := range h.userCodecs {
+			if uc == nil {
+				continue
 			}
-			if matchedIdx < 0 {
-				err = fmt.Errorf("chitanda: undecodable wire v3 packet")
+			r, hd, sID, tAddr, pLoad, ts, sNum, herr := uc.HandleClientWireV3(packet.Bytes(), now)
+			if herr == nil {
+				matchedIdx, reply, handled, sessionID, targetAddr, rawData, timestamp, seq = idx, r, hd, sID, tAddr, pLoad, ts, sNum
+				break
 			}
-		} else {
-			matchedIdx, sessionID, targetAddr, rawData, timestamp, seq, err = server.DecodeClientPacketMulti(h.userCodecs, packet.Bytes(), now)
+		}
+		if matchedIdx < 0 {
+			err = fmt.Errorf("chitanda: undecodable plain udp packet")
 		}
 		// The decoder returns an owned plaintext copy. Release the outer
 		// ciphertext before any potentially blocking routing/target write.

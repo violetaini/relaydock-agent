@@ -151,11 +151,14 @@ func (c *ChitandaInboundConfig) Build() (proto.Message, error) {
 	if fecMode == "" {
 		fecMode = strings.ToLower(strings.TrimSpace(c.FEC))
 	}
-	harq := false
+	if fecMode == "" {
+		fecMode = "auto"
+	}
+	harq := true
 	if c.HARQ != nil {
 		harq = *c.HARQ
 	}
-	calibrate := false
+	calibrate := true
 	if c.Calibrate != nil {
 		calibrate = *c.Calibrate
 	}
@@ -169,13 +172,16 @@ func (c *ChitandaInboundConfig) Build() (proto.Message, error) {
 		return nil, fmt.Errorf("chitanda: unsupported quic_cc %q (expected bbr or cubic)", quicCC)
 	}
 	switch fecMode {
-	case "", "auto", "on", "off":
+	case "auto", "on", "off":
 	default:
 		return nil, fmt.Errorf("chitanda: unsupported fec_mode %q (expected auto, on, or off)", fecMode)
 	}
 	cipherName := strings.ToLower(strings.TrimSpace(c.Cipher))
+	if cipherName == "" {
+		cipherName = "aes-256-gcm"
+	}
 	switch cipherName {
-	case "", "xchacha20-poly1305", "aes-256-gcm":
+	case "xchacha20-poly1305", "aes-256-gcm":
 	default:
 		return nil, fmt.Errorf("chitanda: unsupported cipher %q", cipherName)
 	}
@@ -256,11 +262,14 @@ func (c *ChitandaOutboundConfig) Build() (proto.Message, error) {
 	if fecMode == "" {
 		fecMode = strings.ToLower(strings.TrimSpace(c.FEC))
 	}
-	harq := false
+	if fecMode == "" {
+		fecMode = "auto"
+	}
+	harq := true
 	if c.HARQ != nil {
 		harq = *c.HARQ
 	}
-	calibrate := false
+	calibrate := true
 	if c.Calibrate != nil {
 		calibrate = *c.Calibrate
 	}
@@ -272,6 +281,15 @@ func (c *ChitandaOutboundConfig) Build() (proto.Message, error) {
 	case "bbr", "cubic":
 	default:
 		return nil, fmt.Errorf("chitanda: unsupported quic_cc %q (expected bbr or cubic)", quicCC)
+	}
+	cipherName := strings.ToLower(strings.TrimSpace(c.Cipher))
+	if cipherName == "" {
+		cipherName = "aes-256-gcm"
+	}
+	switch cipherName {
+	case "xchacha20-poly1305", "aes-256-gcm":
+	default:
+		return nil, fmt.Errorf("chitanda: unsupported cipher %q", cipherName)
 	}
 	return &chitanda.OutboundConfig{
 		Server:           c.Server,
@@ -293,7 +311,7 @@ func (c *ChitandaOutboundConfig) Build() (proto.Message, error) {
 		Calibrate:        calibrate,
 		QuicLook:         c.QUICLook,
 		LookName:         strings.TrimSpace(c.LookName),
-		Cipher:           strings.ToLower(strings.TrimSpace(c.Cipher)),
+		Cipher:           cipherName,
 		UdpPorts:         c.UDPPorts,
 	}, nil
 }

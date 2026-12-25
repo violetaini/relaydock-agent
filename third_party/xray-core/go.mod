@@ -65,7 +65,7 @@ require (
 	github.com/refraction-networking/utls v1.8.3-0.20261108164504-a13c59ffe98b
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/stretchr/testify v1.12.1
-	github.com/violetaini/chitanda v1.19.37-0.20261225040021-f226b31c6c7d
+	github.com/violetaini/chitanda v1.19.37-0.20261225075950-a69666c06dd3
 	github.com/vishvananda/netlink v1.3.1
 	github.com/xtls/reality v0.0.0-20261108101329-4bb46b2afd8b
 	github.com/yuin/gopher-lua v1.1.2

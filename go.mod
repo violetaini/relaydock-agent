@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/creack/pty v1.1.24
 	github.com/gorilla/websocket v1.5.3
-	github.com/violetaini/chitanda v1.19.37-0.20261225040021-f226b31c6c7d
+	github.com/violetaini/chitanda v1.19.37-0.20261225075950-a69666c06dd3
 	github.com/xtls/xray-core v1.260327.1-0.20261222153708-cb0b20ee851d
 	golang.org/x/crypto v0.61.0
 	golang.org/x/net v0.65.0
