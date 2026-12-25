@@ -8,7 +8,7 @@ import (
 	"github.com/ghodss/yaml"
 	"github.com/pelletier/go-toml"
 	"github.com/xtls/xray-core/common/errors"
-	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/infra/conf"
 	json_reader "github.com/xtls/xray-core/infra/conf/json"
 )
@@ -42,6 +42,9 @@ func findOffset(b []byte, o int) *offset {
 
 // DecodeJSONConfig reads from reader and decode the config into *conf.Config
 // syntax error could be detected.
+//
+// Permissive: accepts JSON with Java/Python-style comments via json_reader.Reader.
+// Used for local files and stdin where the config is human-edited.
 func DecodeJSONConfig(reader io.Reader) (*conf.Config, error) {
 	jsonConfig := &conf.Config{}
 
@@ -69,7 +72,24 @@ func DecodeJSONConfig(reader io.Reader) (*conf.Config, error) {
 	return jsonConfig, nil
 }
 
-func LoadJSONConfig(reader io.Reader) (*core.Config, error) {
+// DecodeJSONConfigStrict reads standard RFC 8259 JSON without comment-stripping.
+// Used for remote sources (http/https/http+unix) where the payload is produced by
+// automated systems and cannot contain JSON5/JSONC extensions. Avoids the
+// byte-by-byte comment stripper and TeeReader, which are significant overhead on
+// large configs.
+func DecodeJSONConfigStrict(reader io.Reader) (*conf.Config, error) {
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, errors.New("failed to read config file").Base(err)
+	}
+	jsonConfig := &conf.Config{}
+	if err := json.Unmarshal(data, jsonConfig); err != nil {
+		return nil, errors.New("failed to parse remote JSON config").Base(err)
+	}
+	return jsonConfig, nil
+}
+
+func LoadJSONConfig(reader io.Reader) (*configpb.Config, error) {
 	jsonConfig, err := DecodeJSONConfig(reader)
 	if err != nil {
 		return nil, err
@@ -104,7 +124,7 @@ func DecodeTOMLConfig(reader io.Reader) (*conf.Config, error) {
 	return DecodeJSONConfig(bytes.NewReader(jsonFile))
 }
 
-func LoadTOMLConfig(reader io.Reader) (*core.Config, error) {
+func LoadTOMLConfig(reader io.Reader) (*configpb.Config, error) {
 	tomlConfig, err := DecodeTOMLConfig(reader)
 	if err != nil {
 		return nil, err
@@ -134,7 +154,7 @@ func DecodeYAMLConfig(reader io.Reader) (*conf.Config, error) {
 	return DecodeJSONConfig(bytes.NewReader(jsonFile))
 }
 
-func LoadYAMLConfig(reader io.Reader) (*core.Config, error) {
+func LoadYAMLConfig(reader io.Reader) (*configpb.Config, error) {
 	yamlConfig, err := DecodeYAMLConfig(reader)
 	if err != nil {
 		return nil, err

@@ -14,24 +14,26 @@ import (
 	icmpmsg "github.com/violetaini/chitanda/pkg/icmp"
 	"github.com/violetaini/chitanda/pkg/plugin/autoscaler"
 
+	dnstypes "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/policy"
+	proxymanoutbound "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/transport"
+	xruntime "github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
 // OutboundHandler implements proxy.Outbound for Chitanda protocol in Xray
 type OutboundHandler struct {
-	config *OutboundConfig
-	client *client.Client
-	policy policy.Manager
-	initMu sync.Mutex
-	dialer internet.Dialer
+	config   *OutboundConfig
+	client   *client.Client
+	policy   *policy.Instance
+	resolver dnstypes.Client
+	parent   *proxymanoutbound.Handler
+	initMu   sync.Mutex
+	dialer   internet.Dialer
 }
 
 type dialerKey struct{}
@@ -51,15 +53,22 @@ func getDialer(ctx context.Context) internet.Dialer {
 }
 
 func NewOutboundHandler(ctx context.Context, config *OutboundConfig) (*OutboundHandler, error) {
-	v := core.MustFromContext(ctx)
-	pm := v.GetFeature(policy.ManagerType()).(policy.Manager)
-	h := &OutboundHandler{config: config, policy: pm}
+	instance := xruntime.MustFromContext(ctx)
+	h := &OutboundHandler{
+		config:   config,
+		policy:   instance.Policy,
+		resolver: instance.DNS,
+		parent:   proxymanoutbound.FromContext(ctx),
+	}
 	dial := func(ctx context.Context, dest xnet.Destination) (net.Conn, error) {
 		d := getDialer(ctx)
 		if d == nil {
 			h.initMu.Lock()
 			d = h.dialer
 			h.initMu.Unlock()
+		}
+		if d == nil && h.parent != nil {
+			d = h.parent.Transport
 		}
 		if d == nil {
 			return nil, fmt.Errorf("chitanda: Xray outbound dialer not ready: %w", client.ErrCarrierNotReady)
@@ -136,11 +145,10 @@ func NewOutboundHandler(ctx context.Context, config *OutboundConfig) (*OutboundH
 			if ip := net.ParseIP(host); ip != nil {
 				return &net.UDPAddr{IP: ip, Port: port}, nil
 			}
-			resolver, ok := v.GetFeature(dns.ClientType()).(dns.Client)
-			if !ok {
+			if h.resolver == nil {
 				return nil, fmt.Errorf("chitanda: Xray DNS client unavailable")
 			}
-			ips, _, err := resolver.LookupIP(host, dns.IPOption{IPv4Enable: true, IPv6Enable: true})
+			ips, _, err := h.resolver.LookupIP(ctx, host, dnstypes.IPOption{IPv4Enable: true, IPv6Enable: true})
 			if err != nil {
 				return nil, err
 			}
@@ -173,13 +181,14 @@ func NewOutboundHandler(ctx context.Context, config *OutboundConfig) (*OutboundH
 	return h, nil
 }
 
-func (h *OutboundHandler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
-	if dialer != nil {
+func (h *OutboundHandler) Process(ctx context.Context, link *buf.Link) error {
+	if d := getDialer(ctx); d != nil {
 		h.initMu.Lock()
-		h.dialer = dialer
+		h.dialer = d
 		h.initMu.Unlock()
+	} else if h.parent != nil && h.parent.Transport != nil {
+		ctx = withDialer(ctx, h.parent.Transport)
 	}
-	ctx = withDialer(ctx, dialer)
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 || !outbounds[len(outbounds)-1].Target.IsValid() {
 		return fmt.Errorf("chitanda: target not found in context")
@@ -284,7 +293,7 @@ func (s activitySignal) Update() {
 	}
 }
 
-func (h *OutboundHandler) processUDP(ctx context.Context, link *transport.Link, target net.Addr) error {
+func (h *OutboundHandler) processUDP(ctx context.Context, link *buf.Link, target net.Addr) error {
 	pconn, err := h.client.ListenPacket(ctx)
 	if err != nil {
 		return fmt.Errorf("chitanda listen udp: %w", err)
@@ -461,10 +470,4 @@ func (w *streamBufWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	}
 	_, err := w.bw.WriteBatch(bufs)
 	return err
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*OutboundConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewOutboundHandler(ctx, config.(*OutboundConfig))
-	}))
 }

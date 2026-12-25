@@ -24,6 +24,7 @@ import (
 )
 
 func TestDokodemoTCP(t *testing.T) {
+	t.Parallel()
 	tcpServer := tcp.Server{
 		MsgProcessor: xor,
 	}
@@ -32,7 +33,7 @@ func TestDokodemoTCP(t *testing.T) {
 	defer tcpServer.Close()
 
 	userID := protocol.NewID(uuid.New())
-	serverPort := tcp.PickPort()
+	serverPort := pickPort(t)
 	serverConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&log.Config{
@@ -59,7 +60,9 @@ func TestDokodemoTCP(t *testing.T) {
 		},
 		Outbound: []*core.OutboundHandlerConfig{
 			{
-				ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
+				ProxySettings: serial.ToTypedMessage(&freedom.Config{
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
+				}),
 			},
 		},
 	}
@@ -69,7 +72,7 @@ func TestDokodemoTCP(t *testing.T) {
 
 	clientPortRange := uint32(5)
 	retry := 1
-	clientPort := uint32(tcp.PickPort())
+	clientPort := uint32(pickPortRange(t, int(clientPortRange)+1))
 	for {
 		clientConfig := &core.Config{
 			App: []*serial.TypedMessage{
@@ -85,9 +88,9 @@ func TestDokodemoTCP(t *testing.T) {
 						Listen:   net.NewIPOrDomain(net.LocalHostIP),
 					}),
 					ProxySettings: serial.ToTypedMessage(&dokodemo.Config{
-						Address:  net.NewIPOrDomain(dest.Address),
-						Port:     uint32(dest.Port),
-						Networks: []net.Network{net.Network_TCP},
+						RewriteAddress:  net.NewIPOrDomain(dest.Address),
+						RewritePort:     uint32(dest.Port),
+						AllowedNetworks: []net.Network{net.Network_TCP},
 					}),
 				},
 			},
@@ -97,7 +100,7 @@ func TestDokodemoTCP(t *testing.T) {
 						Receiver: &protocol.ServerEndpoint{
 							Address: net.NewIPOrDomain(net.LocalHostIP),
 							Port:    uint32(serverPort),
-							User:    &protocol.User{
+							User: &protocol.User{
 								Account: serial.ToTypedMessage(&vmess.Account{
 									Id: userID.String(),
 								}),
@@ -113,11 +116,14 @@ func TestDokodemoTCP(t *testing.T) {
 			defer CloseServer(server)
 			break
 		}
+		if server != nil {
+			CloseServer(server)
+		}
 		retry++
 		if retry > 5 {
 			t.Fatal("All attempts failed to start client")
 		}
-		clientPort = uint32(tcp.PickPort())
+		clientPort = uint32(pickPortRange(t, int(clientPortRange)+1))
 	}
 
 	for port := clientPort; port <= clientPort+clientPortRange; port++ {
@@ -128,6 +134,7 @@ func TestDokodemoTCP(t *testing.T) {
 }
 
 func TestDokodemoUDP(t *testing.T) {
+	t.Parallel()
 	udpServer := udp.Server{
 		MsgProcessor: xor,
 	}
@@ -136,7 +143,7 @@ func TestDokodemoUDP(t *testing.T) {
 	defer udpServer.Close()
 
 	userID := protocol.NewID(uuid.New())
-	serverPort := tcp.PickPort()
+	serverPort := pickPort(t)
 	serverConfig := &core.Config{
 		Inbound: []*core.InboundHandlerConfig{
 			{
@@ -157,7 +164,9 @@ func TestDokodemoUDP(t *testing.T) {
 		},
 		Outbound: []*core.OutboundHandlerConfig{
 			{
-				ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
+				ProxySettings: serial.ToTypedMessage(&freedom.Config{
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
+				}),
 			},
 		},
 	}
@@ -167,7 +176,7 @@ func TestDokodemoUDP(t *testing.T) {
 
 	clientPortRange := uint32(3)
 	retry := 1
-	clientPort := uint32(udp.PickPort())
+	clientPort := uint32(pickPortRange(t, int(clientPortRange)+1))
 	for {
 		clientConfig := &core.Config{
 			Inbound: []*core.InboundHandlerConfig{
@@ -177,9 +186,9 @@ func TestDokodemoUDP(t *testing.T) {
 						Listen:   net.NewIPOrDomain(net.LocalHostIP),
 					}),
 					ProxySettings: serial.ToTypedMessage(&dokodemo.Config{
-						Address:  net.NewIPOrDomain(dest.Address),
-						Port:     uint32(dest.Port),
-						Networks: []net.Network{net.Network_UDP},
+						RewriteAddress:  net.NewIPOrDomain(dest.Address),
+						RewritePort:     uint32(dest.Port),
+						AllowedNetworks: []net.Network{net.Network_UDP},
 					}),
 				},
 			},
@@ -189,7 +198,7 @@ func TestDokodemoUDP(t *testing.T) {
 						Receiver: &protocol.ServerEndpoint{
 							Address: net.NewIPOrDomain(net.LocalHostIP),
 							Port:    uint32(serverPort),
-							User:    &protocol.User{
+							User: &protocol.User{
 								Account: serial.ToTypedMessage(&vmess.Account{
 									Id: userID.String(),
 								}),
@@ -205,11 +214,14 @@ func TestDokodemoUDP(t *testing.T) {
 			defer CloseServer(server)
 			break
 		}
+		if server != nil {
+			CloseServer(server)
+		}
 		retry++
 		if retry > 5 {
 			t.Fatal("All attempts failed to start client")
 		}
-		clientPort = uint32(udp.PickPort())
+		clientPort = uint32(pickPortRange(t, int(clientPortRange)+1))
 	}
 
 	var errg errgroup.Group

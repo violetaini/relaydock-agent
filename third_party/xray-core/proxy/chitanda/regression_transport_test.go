@@ -6,8 +6,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 	"io"
 	"net"
 	"testing"
@@ -57,14 +56,14 @@ func TestReviewH3RealAdapterContextAndShutdown(t *testing.T) {
 	}
 	defer cliPC.Close()
 	tags := make(chan string, 4)
-	disp := &mockTestDispatcher{dispatchFn: func(ctx context.Context, d xnet.Destination) (*transport.Link, error) {
+	disp := &mockTestDispatcher{dispatchFn: func(ctx context.Context, d xnet.Destination) (*buf.Link, error) {
 		tag := "<nil>"
 		if in := session.InboundFromContext(ctx); in != nil {
 			tag = in.Tag
 		}
 		tags <- tag
 		r, w := pipe.New()
-		return &transport.Link{Reader: r, Writer: w}, nil
+		return &buf.Link{Reader: r, Writer: w}, nil
 	}}
 	h, e := newTestInboundHandler(t, newTestContextWithDispatcher(t, disp), &InboundConfig{Psk: string(reviewKey), Path: "/review", Transport: "h3", StrictSni: "localhost"})
 	if e != nil {
@@ -121,14 +120,14 @@ func TestReviewH3RealAdapterContextAndShutdown(t *testing.T) {
 
 func TestReviewH1RealAdapterContext(t *testing.T) {
 	tags := make(chan string, 1)
-	disp := &mockTestDispatcher{dispatchFn: func(ctx context.Context, d xnet.Destination) (*transport.Link, error) {
+	disp := &mockTestDispatcher{dispatchFn: func(ctx context.Context, d xnet.Destination) (*buf.Link, error) {
 		tag := "<nil>"
 		if in := session.InboundFromContext(ctx); in != nil {
 			tag = in.Tag
 		}
 		tags <- tag
 		r, w := pipe.New()
-		return &transport.Link{Reader: r, Writer: w}, nil
+		return &buf.Link{Reader: r, Writer: w}, nil
 	}}
 	h, e := newTestInboundHandler(t, newTestContextWithDispatcher(t, disp), &InboundConfig{Psk: string(reviewKey), Path: "/review", Transport: "h1"})
 	if e != nil {

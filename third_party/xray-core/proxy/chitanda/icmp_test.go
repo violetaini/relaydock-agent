@@ -12,8 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 func TestXrayOutboundICMPPortZeroUplink(t *testing.T) {
@@ -53,7 +52,7 @@ func TestXrayOutbound_ICMPAddrDownlink(t *testing.T) {
 	h := &OutboundHandler{client: c}
 	done := make(chan error, 1)
 	go func() {
-		done <- h.Process(ctx, &transport.Link{Reader: r, Writer: writer}, nil)
+		done <- h.Process(ctx, &buf.Link{Reader: r, Writer: writer})
 	}()
 
 	// Send an initial uplink packet to establish session

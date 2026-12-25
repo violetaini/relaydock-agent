@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
 	"github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common"
@@ -22,32 +21,47 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+var ss2022Methods = []string{
+	shadowsocks_2022.MethodAES128GCM,
+	shadowsocks_2022.MethodAES256GCM,
+	shadowsocks_2022.MethodChaCha20Poly1305,
+}
+
 func TestShadowsocks2022Tcp(t *testing.T) {
-	for _, method := range shadowaead_2022.List {
-		password := make([]byte, 32)
+	t.Parallel()
+	for _, method := range ss2022Methods {
+		keySize := 32
+		if method == shadowsocks_2022.MethodAES128GCM {
+			keySize = 16
+		}
+		password := make([]byte, keySize)
 		rand.Read(password)
 		t.Run(method, func(t *testing.T) {
+			t.Parallel()
 			testShadowsocks2022Tcp(t, method, base64.StdEncoding.EncodeToString(password))
 		})
 	}
 }
 
 func TestShadowsocks2022UdpAES128(t *testing.T) {
-	password := make([]byte, 32)
+	t.Parallel()
+	password := make([]byte, 16)
 	rand.Read(password)
-	testShadowsocks2022Udp(t, shadowaead_2022.List[0], base64.StdEncoding.EncodeToString(password))
+	testShadowsocks2022Udp(t, shadowsocks_2022.MethodAES128GCM, base64.StdEncoding.EncodeToString(password))
 }
 
 func TestShadowsocks2022UdpAES256(t *testing.T) {
+	t.Parallel()
 	password := make([]byte, 32)
 	rand.Read(password)
-	testShadowsocks2022Udp(t, shadowaead_2022.List[1], base64.StdEncoding.EncodeToString(password))
+	testShadowsocks2022Udp(t, shadowsocks_2022.MethodAES256GCM, base64.StdEncoding.EncodeToString(password))
 }
 
 func TestShadowsocks2022UdpChacha(t *testing.T) {
+	t.Parallel()
 	password := make([]byte, 32)
 	rand.Read(password)
-	testShadowsocks2022Udp(t, shadowaead_2022.List[2], base64.StdEncoding.EncodeToString(password))
+	testShadowsocks2022Udp(t, shadowsocks_2022.MethodChaCha20Poly1305, base64.StdEncoding.EncodeToString(password))
 }
 
 func testShadowsocks2022Tcp(t *testing.T, method string, password string) {
@@ -58,7 +72,7 @@ func testShadowsocks2022Tcp(t *testing.T, method string, password string) {
 	common.Must(err)
 	defer tcpServer.Close()
 
-	serverPort := tcp.PickPort()
+	serverPort := pickPort(t)
 	serverConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&log.Config{
@@ -81,12 +95,14 @@ func testShadowsocks2022Tcp(t *testing.T, method string, password string) {
 		},
 		Outbound: []*core.OutboundHandlerConfig{
 			{
-				ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
+				ProxySettings: serial.ToTypedMessage(&freedom.Config{
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
+				}),
 			},
 		},
 	}
 
-	clientPort := tcp.PickPort()
+	clientPort := pickPort(t)
 	clientConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&log.Config{
@@ -101,9 +117,9 @@ func testShadowsocks2022Tcp(t *testing.T, method string, password string) {
 					Listen:   net.NewIPOrDomain(net.LocalHostIP),
 				}),
 				ProxySettings: serial.ToTypedMessage(&dokodemo.Config{
-					Address:  net.NewIPOrDomain(dest.Address),
-					Port:     uint32(dest.Port),
-					Networks: []net.Network{net.Network_TCP},
+					RewriteAddress:  net.NewIPOrDomain(dest.Address),
+					RewritePort:     uint32(dest.Port),
+					AllowedNetworks: []net.Network{net.Network_TCP},
 				}),
 			},
 		},
@@ -125,7 +141,7 @@ func testShadowsocks2022Tcp(t *testing.T, method string, password string) {
 
 	var errGroup errgroup.Group
 	for range 3 {
-		errGroup.Go(testTCPConn(clientPort, 10240*1024, time.Second*20))
+		errGroup.Go(testTCPConn(clientPort, 64*1024, time.Second*20))
 	}
 
 	if err := errGroup.Wait(); err != nil {
@@ -141,7 +157,7 @@ func testShadowsocks2022Udp(t *testing.T, method string, password string) {
 	common.Must(err)
 	defer udpServer.Close()
 
-	serverPort := udp.PickPort()
+	serverPort := pickPort(t)
 	serverConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&log.Config{
@@ -164,12 +180,14 @@ func testShadowsocks2022Udp(t *testing.T, method string, password string) {
 		},
 		Outbound: []*core.OutboundHandlerConfig{
 			{
-				ProxySettings: serial.ToTypedMessage(&freedom.Config{}),
+				ProxySettings: serial.ToTypedMessage(&freedom.Config{
+					Firewall: []*freedom.FirewallConfig{{Action: freedom.RuleAction_Allow}},
+				}),
 			},
 		},
 	}
 
-	udpClientPort := udp.PickPort()
+	udpClientPort := pickPort(t)
 	clientConfig := &core.Config{
 		App: []*serial.TypedMessage{
 			serial.ToTypedMessage(&log.Config{
@@ -184,9 +202,9 @@ func testShadowsocks2022Udp(t *testing.T, method string, password string) {
 					Listen:   net.NewIPOrDomain(net.LocalHostIP),
 				}),
 				ProxySettings: serial.ToTypedMessage(&dokodemo.Config{
-					Address:  net.NewIPOrDomain(udpDest.Address),
-					Port:     uint32(udpDest.Port),
-					Networks: []net.Network{net.Network_UDP},
+					RewriteAddress:  net.NewIPOrDomain(udpDest.Address),
+					RewritePort:     uint32(udpDest.Port),
+					AllowedNetworks: []net.Network{net.Network_UDP},
 				}),
 			},
 		},

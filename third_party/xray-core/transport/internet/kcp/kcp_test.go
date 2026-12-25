@@ -1,13 +1,13 @@
 package kcp_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"io"
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -19,9 +19,16 @@ import (
 
 func TestDialAndListen(t *testing.T) {
 	listerner, err := NewListener(context.Background(), net.LocalHostIP, net.Port(0), &internet.MemoryStreamConfig{
-		ProtocolName:     "mkcp",
-		ProtocolSettings: &Config{},
-	}, func(conn stat.Connection) {
+		ProtocolName: "mkcp",
+		ProtocolSettings: &Config{
+			Mtu:              1350,
+			Tti:              50,
+			UplinkCapacity:   5,
+			DownlinkCapacity: 20,
+			CwndMultiplier:   20,
+			MaxSendingWindow: 2 * 1024 * 1024,
+		},
+	}, func(_ context.Context, conn stat.Connection) {
 		go func(c stat.Connection) {
 			payload := make([]byte, 4096)
 			for {
@@ -46,8 +53,15 @@ func TestDialAndListen(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		errg.Go(func() error {
 			clientConn, err := DialKCP(context.Background(), net.UDPDestination(net.LocalHostIP, port), &internet.MemoryStreamConfig{
-				ProtocolName:     "mkcp",
-				ProtocolSettings: &Config{},
+				ProtocolName: "mkcp",
+				ProtocolSettings: &Config{
+					Mtu:              1350,
+					Tti:              50,
+					UplinkCapacity:   5,
+					DownlinkCapacity: 20,
+					CwndMultiplier:   20,
+					MaxSendingWindow: 2 * 1024 * 1024,
+				},
 			})
 			if err != nil {
 				return err
@@ -65,8 +79,8 @@ func TestDialAndListen(t *testing.T) {
 			for idx, b := range clientSend {
 				clientExpected[idx] = b ^ 'c'
 			}
-			if r := cmp.Diff(clientReceived, clientExpected); r != "" {
-				return errors.New(r)
+			if !bytes.Equal(clientReceived, clientExpected) {
+				return errors.New("KCP echo differs from the expected payload")
 			}
 			return nil
 		})

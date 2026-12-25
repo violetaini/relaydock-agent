@@ -24,8 +24,7 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 type multiUserUDPConn struct {
@@ -68,7 +67,7 @@ func TestXrayInboundMultiUserHTTP(t *testing.T) {
 	var dispatchedUsers []*protocol.MemoryUser
 
 	d := &mockTestDispatcher{
-		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
 			inbound := session.InboundFromContext(ctx)
 			mu.Lock()
 			if inbound != nil && inbound.User != nil {
@@ -171,14 +170,14 @@ func TestXrayInboundMultiUserH3AndAuto(t *testing.T) {
 				defer clientPacket.Close()
 
 				identities := make(chan string, 2)
-				dispatcher := &mockTestDispatcher{dispatchFn: func(ctx context.Context, _ xnet.Destination) (*transport.Link, error) {
+				dispatcher := &mockTestDispatcher{dispatchFn: func(ctx context.Context, _ xnet.Destination) (*buf.Link, error) {
 					identity := ""
 					if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.User != nil {
 						identity = inbound.User.Email
 					}
 					identities <- identity
 					reader, writer := pipe.New()
-					return &transport.Link{Reader: reader, Writer: writer}, nil
+					return &buf.Link{Reader: reader, Writer: writer}, nil
 				}}
 				h, err := newTestInboundHandler(t, newTestContextWithDispatcher(t, dispatcher), &InboundConfig{
 					Path: "/api/sync", Transport: mode, StrictSni: "localhost",
@@ -238,14 +237,14 @@ func TestXrayInboundMultiUserH3AndAutoConcurrent(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			type event struct{ email, target string }
 			events := make(chan event, 4)
-			dispatcher := &mockTestDispatcher{dispatchFn: func(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+			dispatcher := &mockTestDispatcher{dispatchFn: func(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
 				email := ""
 				if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.User != nil {
 					email = inbound.User.Email
 				}
 				events <- event{email, dest.NetAddr()}
 				reader, writer := pipe.New()
-				return &transport.Link{Reader: reader, Writer: writer}, nil
+				return &buf.Link{Reader: reader, Writer: writer}, nil
 			}}
 			h, err := newTestInboundHandler(t, newTestContextWithDispatcher(t, dispatcher), &InboundConfig{
 				Path: "/api/sync", Transport: mode, StrictSni: "localhost",
@@ -380,7 +379,7 @@ func TestXrayMultiUserStatsPolicy(t *testing.T) {
 		ctx = requestContext(ctx)
 		upReader, upWriter := pipe.New()
 		downReader, downWriter := pipe.New()
-		link := xdispatcher.WrapLink(ctx, policy, manager, &transport.Link{Reader: upReader, Writer: downWriter})
+		link := xdispatcher.WrapLink(ctx, policy, manager, &buf.Link{Reader: upReader, Writer: downWriter})
 		writeDone := make(chan error, 1)
 		go func() { writeDone <- upWriter.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte(tc.up))}) }()
 		mb, err := link.Reader.ReadMultiBuffer()
@@ -430,7 +429,7 @@ func TestXrayInboundMultiUserPlainH1(t *testing.T) {
 	dispatchedUserCh := make(chan *protocol.MemoryUser, 1)
 
 	d := &mockTestDispatcher{
-		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
 			inbound := session.InboundFromContext(ctx)
 			if inbound != nil && inbound.User != nil {
 				select {
@@ -439,7 +438,7 @@ func TestXrayInboundMultiUserPlainH1(t *testing.T) {
 				}
 			}
 			r, w := pipe.New()
-			return &transport.Link{Reader: r, Writer: w}, nil
+			return &buf.Link{Reader: r, Writer: w}, nil
 		},
 	}
 
@@ -514,7 +513,7 @@ func TestXrayInboundMultiUserStream(t *testing.T) {
 	dispatchedUserCh := make(chan *protocol.MemoryUser, 1)
 
 	d := &mockTestDispatcher{
-		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
 			inbound := session.InboundFromContext(ctx)
 			if inbound != nil && inbound.User != nil {
 				select {
@@ -523,7 +522,7 @@ func TestXrayInboundMultiUserStream(t *testing.T) {
 				}
 			}
 			r, w := pipe.New()
-			return &transport.Link{Reader: r, Writer: w}, nil
+			return &buf.Link{Reader: r, Writer: w}, nil
 		},
 	}
 
@@ -609,7 +608,7 @@ func TestXrayInboundMultiUserNativeUDP(t *testing.T) {
 	var lastDest xnet.Destination
 
 	d := &mockTestDispatcher{
-		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
 			inbound := session.InboundFromContext(ctx)
 			mu.Lock()
 			if inbound != nil && inbound.User != nil {
@@ -629,7 +628,7 @@ func TestXrayInboundMultiUserNativeUDP(t *testing.T) {
 				}
 			}()
 
-			return &transport.Link{
+			return &buf.Link{
 				Reader: downReader,
 				Writer: upWriter,
 			}, nil

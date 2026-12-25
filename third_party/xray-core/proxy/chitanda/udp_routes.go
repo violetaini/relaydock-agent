@@ -13,7 +13,7 @@ import (
 	icmpmsg "github.com/violetaini/chitanda/pkg/icmp"
 	"github.com/violetaini/chitanda/pkg/server"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/app/routing"
 )
 
 const maxUDPRoutes = 1024

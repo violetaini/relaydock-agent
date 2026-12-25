@@ -5,10 +5,10 @@ import (
 	"errors"
 	"github.com/violetaini/chitanda/pkg/auth"
 	"github.com/violetaini/chitanda/pkg/server"
+	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 	"net"
 	"net/http/httptest"
 	"strconv"
@@ -19,7 +19,7 @@ import (
 
 func TestRegressionMultiplexedContextIsolation(t *testing.T) {
 	var contexts []context.Context
-	d := &mockTestDispatcher{dispatchFn: func(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+	d := &mockTestDispatcher{dispatchFn: func(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
 		contexts = append(contexts, ctx)
 		return nil, errors.New("audit: do not connect")
 	}}
@@ -64,10 +64,10 @@ func TestRegressionNativeUDPPerTargetRouting(t *testing.T) {
 	}
 	defer cli.Close()
 	dispatched := make(chan string, 4)
-	d := &mockTestDispatcher{dispatchFn: func(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+	d := &mockTestDispatcher{dispatchFn: func(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
 		dispatched <- dest.NetAddr()
 		r, w := pipe.New()
-		return &transport.Link{Reader: r, Writer: w}, nil
+		return &buf.Link{Reader: r, Writer: w}, nil
 	}}
 	h, e := newTestInboundHandler(t, newTestContextWithDispatcher(t, d), &InboundConfig{Psk: string(reviewKey), Path: "/audit", Transport: "stream"})
 	if e != nil {

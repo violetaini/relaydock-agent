@@ -38,7 +38,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v7
         with:
-          go-version: '1.26'
+          go-version: '1.27'
           cache: true
 
       - name: Verify dependencies and record official Xray version
@@ -94,7 +94,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26'
+          go-version: '1.27'
           cache: true
       - name: Build portable Agent
         env:
@@ -195,7 +195,7 @@ jobs:
       - name: Setup Go (for signing)
         uses: actions/setup-go@v7
         with:
-          go-version: '1.26'
+          go-version: '1.27'
 
       # 用离线 Ed25519 私钥(GitHub secret)对每个二进制做分离签名,产出 <bin>.sig。
       # agent 自更新时用内嵌公钥校验,私钥从不落主控 → 主控被攻破也签不出可被接受的木马 binary。

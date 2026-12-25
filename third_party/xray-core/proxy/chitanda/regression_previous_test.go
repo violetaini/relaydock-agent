@@ -13,10 +13,8 @@ import (
 	"github.com/violetaini/chitanda/pkg/server"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 )
 
 var reviewKey = []byte("local-review-only-test-key-32-bytes")
@@ -86,7 +84,7 @@ func TestReviewOutboundUDPOwnershipAndDestination(t *testing.T) {
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest}})
 	h := &OutboundHandler{client: c}
 	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, &transport.Link{Reader: r, Writer: writer}, nil) }()
+	go func() { done <- h.Process(ctx, &buf.Link{Reader: r, Writer: writer}) }()
 	packet := buf.FromBytes([]byte("query"))
 	other := xnet.UDPDestination(xnet.ParseAddress("192.0.2.2"), 5353)
 	packet.UDP = &other
@@ -166,7 +164,7 @@ func TestReviewOutboundTCPRemoteEOF(t *testing.T) {
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: xnet.TCPDestination(xnet.ParseAddress("192.0.2.1"), 443)}})
 	h := &OutboundHandler{client: c}
 	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, &transport.Link{Reader: r, Writer: writer}, nil) }()
+	go func() { done <- h.Process(ctx, &buf.Link{Reader: r, Writer: writer}) }()
 	mb := recvReview(t, writer.writes)
 	buf.ReleaseMulti(mb)
 	cancel()
@@ -197,20 +195,19 @@ type reviewDispatcher struct {
 	readers []*pipe.Reader
 }
 
-func (d *reviewDispatcher) Type() interface{} { return routing.DispatcherType() }
-func (d *reviewDispatcher) Start() error      { return nil }
+func (d *reviewDispatcher) Start() error { return nil }
 func (d *reviewDispatcher) Close() error {
 	for _, r := range d.readers {
 		r.Interrupt()
 	}
 	return nil
 }
-func (d *reviewDispatcher) Dispatch(context.Context, xnet.Destination) (*transport.Link, error) {
+func (d *reviewDispatcher) Dispatch(context.Context, xnet.Destination) (*buf.Link, error) {
 	r, _ := pipe.New()
 	d.readers = append(d.readers, r)
-	return &transport.Link{Reader: r, Writer: d.writes}, nil
+	return &buf.Link{Reader: r, Writer: d.writes}, nil
 }
-func (d *reviewDispatcher) DispatchLink(context.Context, xnet.Destination, *transport.Link) error {
+func (d *reviewDispatcher) DispatchLink(context.Context, xnet.Destination, *buf.Link) error {
 	return nil
 }
 func TestReviewInboundReplayAcrossAssociations(t *testing.T) {

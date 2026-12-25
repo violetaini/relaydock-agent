@@ -8,6 +8,10 @@ option java_multiple_files = true;
 
 import "common/protocol/server_spec.proto";
 import "transport/internet/config.proto";
+import "common/net/port.proto";
+import "common/net/network.proto";
+import "common/geodata/geodat.proto";
+import "common/log/log.proto";
 
 message DestinationOverride {
   xray.common.protocol.ServerEndpoint server = 1;
@@ -23,6 +27,7 @@ message Fragment {
   uint64 max_split_min = 7;
   uint64 max_split_max = 8;
 }
+
 message Noise {
   uint64 length_min = 1;
   uint64 length_max = 2;
@@ -32,11 +37,37 @@ message Noise {
   string apply_to = 6;
 }
 
+message Range {
+  uint64 min = 1;
+  uint64 max = 2;
+}
+
+enum RuleAction {
+  Allow = 0;
+  Block = 1;
+}
+
+message Reply {
+  string type = 1;
+  bytes custom_response_data = 2;
+}
+
+message FirewallConfig {
+  RuleAction action = 1;
+  repeated xray.common.net.Network networks = 2;
+  xray.common.net.PortList port_list = 3;
+  repeated xray.common.geodata.IPRule ip = 4;
+  Range delay = 5;
+  optional xray.common.log.Severity log_level = 6;
+  Reply reply = 7;
+}
+
 message Config {
+  reserved 6;
   xray.transport.internet.DomainStrategy domain_strategy = 1;
   DestinationOverride destination_override = 3;
   uint32 user_level = 4;
   Fragment fragment = 5;
-  uint32 proxy_protocol = 6;
   repeated Noise noises = 7;
+  repeated FirewallConfig firewall = 8;
 }

@@ -17,7 +17,6 @@ import (
 	"github.com/xtls/xray-core/app/metrics"
 	"github.com/xtls/xray-core/app/policy"
 
-	mydispatcher "github.com/violetaini/relaydock-agent/internal/dispatcher"
 	"github.com/violetaini/relaydock-agent/internal/limiter"
 )
 
@@ -66,7 +65,8 @@ func TestConfigJSON(jsonData []byte) error {
 	if err := ValidateConfigProtocols(jsonData); err != nil {
 		return err
 	}
-	_, err := confserial.LoadJSONConfig(bytes.NewReader(jsonData))
+	normalized := NormalizeConfigJSONForModernXray(jsonData)
+	_, err := confserial.LoadJSONConfig(bytes.NewReader(normalized))
 	return err
 }
 
@@ -122,18 +122,17 @@ func buildCoreConfigJSONWithSuppressedInbounds(data []byte, suppressed map[strin
 	if err := ValidateConfigProtocols(data); err != nil {
 		return nil, err
 	}
+	data = NormalizeConfigJSONForModernXray(data)
 
 	pbConfig, err := confserial.LoadJSONConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
 
-	// 只注册自定义 dispatcher,不再注册 officialdispatcher。
-	// 自定义 dispatcher.Type() 返回 routing.DispatcherType(),会被作为标准 routing.Dispatcher feature 解析,
-	// 所有走 routing.Dispatcher 的流量进入自定义实现 → limiter / per-user RateWriter / user-traffic stats 才能挂得上。
-	// 若同时注册官方 dispatcher,xray-core 内部会以官方实现为准,limiter 钩子完全无效。
+	// Xray v26.12+ injects our custom limiter dispatcher via core.WithCustomDispatcher;
+	// keeping officialdispatcher.Config in App ensures routing/observatory checks pass.
 	customApps := []*serial.TypedMessage{
-		serial.ToTypedMessage(&mydispatcher.Config{}),
+		serial.ToTypedMessage(&officialdispatcher.Config{}),
 		serial.ToTypedMessage(&officialstats.Config{}),
 		serial.ToTypedMessage(&policy.Config{
 			Level: map[uint32]*policy.Policy{
@@ -163,7 +162,6 @@ func buildCoreConfigJSONWithSuppressedInbounds(data []byte, suppressed map[strin
 		serial.GetMessageType(&officialdispatcher.Config{}): true,
 		serial.GetMessageType(&officialstats.Config{}):      true,
 		serial.GetMessageType(&policy.Config{}):             true,
-		serial.GetMessageType(&mydispatcher.Config{}):       true,
 		serial.GetMessageType(&metrics.Config{}):            true,
 	}
 	for _, app := range pbConfig.App {

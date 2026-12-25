@@ -1,12 +1,13 @@
 package protocol
 
 import (
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 )
 
 type ServerSpec struct {
-	Destination  net.Destination
-	User         *MemoryUser
+	Destination net.Destination
+	User        *MemoryUser
 }
 
 func NewServerSpec(dest net.Destination, user *MemoryUser) *ServerSpec {
@@ -17,6 +18,9 @@ func NewServerSpec(dest net.Destination, user *MemoryUser) *ServerSpec {
 }
 
 func NewServerSpecFromPB(spec *ServerEndpoint) (*ServerSpec, error) {
+	if spec == nil || spec.Address == nil {
+		return nil, errors.New("server address is not set")
+	}
 	dest := net.TCPDestination(spec.Address.AsAddress(), net.Port(spec.Port))
 	var dUser *MemoryUser
 	if spec.User != nil {

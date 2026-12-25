@@ -8,9 +8,8 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 	"google.golang.org/protobuf/proto"
 	"net/http"
 	"net/http/httptest"
@@ -48,7 +47,7 @@ func TestReviewUDPDatagramAtomicity(t *testing.T) {
 	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: dest}})
 	h := &OutboundHandler{client: c}
 	done := make(chan error, 1)
-	go func() { done <- h.Process(ctx, &transport.Link{Reader: r, Writer: writer}, nil) }()
+	go func() { done <- h.Process(ctx, &buf.Link{Reader: r, Writer: writer}) }()
 	_ = w.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("query"))})
 	wire := recvReview(t, p.out)
 	codec, _ := server.NewPlainUDPCodec(reviewKey)

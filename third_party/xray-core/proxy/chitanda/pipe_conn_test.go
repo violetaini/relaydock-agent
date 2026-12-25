@@ -14,7 +14,7 @@ import (
 	"github.com/violetaini/chitanda/pkg/server"
 
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // This writer intentionally implements only buf.Writer, like Xray's pipe.

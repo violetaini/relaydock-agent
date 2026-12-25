@@ -5,7 +5,7 @@ import (
 
 	"github.com/violetaini/relaydock-agent/internal/collector"
 
-	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/app/stats"
 )
 
 // CollectStats reads traffic counters from the embedded stats.Manager
@@ -68,16 +68,8 @@ func (e *EmbeddedXray) SnapshotUserTraffic() map[string]int64 {
 		return nil
 	}
 
-	type counterLister interface {
-		VisitCounters(func(string, stats.Counter) bool)
-	}
-	lister, ok := sm.(counterLister)
-	if !ok {
-		return nil
-	}
-
 	result := make(map[string]int64)
-	lister.VisitCounters(func(name string, c stats.Counter) bool {
+	sm.VisitCounters(func(name string, c stats.Counter) bool {
 		if !strings.HasPrefix(name, "user>>>") {
 			return true
 		}
@@ -92,32 +84,27 @@ func (e *EmbeddedXray) SnapshotUserTraffic() map[string]int64 {
 	return result
 }
 
-func collectCounterPair(sm stats.Manager, dest map[string]collector.TrafficData, category string) {
-	type counterLister interface {
-		VisitCounters(func(string, stats.Counter) bool)
-	}
-	if lister, ok := sm.(counterLister); ok {
-		lister.VisitCounters(func(name string, c stats.Counter) bool {
-			if !strings.HasPrefix(name, category+">>>") {
-				return true
-			}
-			parts := strings.Split(name, ">>>")
-			if len(parts) != 4 || parts[2] != "traffic" {
-				return true
-			}
-			tag := parts[1]
-			direction := parts[3]
-			value := c.Value() // cumulative; resets only when xray process restarts
-
-			td := dest[tag]
-			switch direction {
-			case "uplink":
-				td.Uplink = value
-			case "downlink":
-				td.Downlink = value
-			}
-			dest[tag] = td
+func collectCounterPair(sm *stats.Instance, dest map[string]collector.TrafficData, category string) {
+	sm.VisitCounters(func(name string, c stats.Counter) bool {
+		if !strings.HasPrefix(name, category+">>>") {
 			return true
-		})
-	}
+		}
+		parts := strings.Split(name, ">>>")
+		if len(parts) != 4 || parts[2] != "traffic" {
+			return true
+		}
+		tag := parts[1]
+		direction := parts[3]
+		value := c.Value() // cumulative; resets only when xray process restarts
+
+		td := dest[tag]
+		switch direction {
+		case "uplink":
+			td.Uplink = value
+		case "downlink":
+			td.Downlink = value
+		}
+		dest[tag] = td
+		return true
+	})
 }

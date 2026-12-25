@@ -2,28 +2,25 @@ package dispatcher
 
 import (
 	"context"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	officialdispatcher "github.com/xtls/xray-core/app/dispatcher"
+	dnstypes "github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 
 	"github.com/violetaini/relaydock-agent/internal/limiter"
 )
@@ -91,12 +88,24 @@ func (r *cachedReader) Interrupt() {
 
 type Dispatcher struct {
 	ohm    outbound.Manager
-	router routing.Router
-	policy policy.Manager
-	stats  stats.Manager
-	fdns   dns.FakeDNSEngine
+	router *router.Router
+	policy *policy.Instance
+	stats  *stats.Instance
+	fdns   dnstypes.FakeDNSEngine
 
 	Limiter *limiter.Limiter
+}
+
+// Init wires Xray v26.12+ runtime components into the custom dispatcher.
+func (d *Dispatcher) Init(om outbound.Manager, r *router.Router, pm *policy.Instance, sm *stats.Instance, fakeDNS dnstypes.FakeDNSEngine) {
+	d.ohm = om
+	d.router = r
+	d.policy = pm
+	d.stats = sm
+	d.fdns = fakeDNS
+	if d.Limiter == nil {
+		d.Limiter = limiter.New()
+	}
 }
 
 func inboundSourceHostIP(sessionInbound *session.Inbound) string {
@@ -135,7 +144,7 @@ func (d *Dispatcher) resolveInboundUser(sessionInbound *session.Inbound) (*proto
 	return sessionInbound.User, nil
 }
 
-func interruptAndCloseLink(link *transport.Link) {
+func interruptAndCloseLink(link *buf.Link) {
 	if link == nil {
 		return
 	}
@@ -147,7 +156,7 @@ func interruptAndCloseLink(link *transport.Link) {
 	}
 }
 
-func (d *Dispatcher) limitAnonymousDispatchLink(tag string, link *transport.Link) bool {
+func (d *Dispatcher) limitAnonymousDispatchLink(tag string, link *buf.Link) bool {
 	if d.Limiter == nil || link == nil {
 		return false
 	}
@@ -160,40 +169,19 @@ func (d *Dispatcher) limitAnonymousDispatchLink(tag string, link *transport.Link
 	return true
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		d := &Dispatcher{}
-		if err := core.RequireFeatures(ctx, func(om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager) error {
-			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				d.fdns = fdns
-			})
-			d.ohm = om
-			d.router = router
-			d.policy = pm
-			d.stats = sm
-			d.Limiter = limiter.New()
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		return d, nil
-	}))
-}
+func (*Dispatcher) Start() error { return nil }
+func (*Dispatcher) Close() error { return nil }
 
-func (*Dispatcher) Type() interface{} { return Type() }
-func (*Dispatcher) Start() error      { return nil }
-func (*Dispatcher) Close() error      { return nil }
-
-func (d *Dispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link, error) {
+func (d *Dispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link, error) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
 
-	inboundLink := &transport.Link{
+	inboundLink := &buf.Link{
 		Reader: downlinkReader,
 		Writer: uplinkWriter,
 	}
-	outboundLink := &transport.Link{
+	outboundLink := &buf.Link{
 		Reader: uplinkReader,
 		Writer: downlinkWriter,
 	}
@@ -242,32 +230,34 @@ func (d *Dispatcher) getLink(ctx context.Context) (*transport.Link, *transport.L
 			outboundLink.Writer = d.Limiter.RateWriter(outboundLink.Writer, bucket)
 		}
 
-		p := d.policy.ForLevel(user.Level)
-		if p.Stats.UserUplink {
-			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
-			if c, _ := stats.GetOrRegisterCounter(d.stats, name); c != nil {
-				inboundLink.Writer = &officialdispatcher.SizeStatWriter{
-					Counter: c,
-					Writer:  inboundLink.Writer,
+		if d.policy != nil && d.stats != nil {
+			p := d.policy.ForLevel(user.Level)
+			if p.Stats.UserUplink {
+				name := "user>>>" + user.Email + ">>>traffic>>>uplink"
+				if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
+					inboundLink.Writer = &buf.SizeStatWriter{
+						Counter: c,
+						Writer:  inboundLink.Writer,
+					}
 				}
 			}
-		}
-		if p.Stats.UserDownlink {
-			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
-			if c, _ := stats.GetOrRegisterCounter(d.stats, name); c != nil {
-				outboundLink.Writer = &officialdispatcher.SizeStatWriter{
-					Counter: c,
-					Writer:  outboundLink.Writer,
+			if p.Stats.UserDownlink {
+				name := "user>>>" + user.Email + ">>>traffic>>>downlink"
+				if c, _ := d.stats.GetOrRegisterCounter(name); c != nil {
+					outboundLink.Writer = &buf.SizeStatWriter{
+						Counter: c,
+						Writer:  outboundLink.Writer,
+					}
 				}
 			}
-		}
 
-		if p.Stats.UserOnline {
-			name := "user>>>" + user.Email + ">>>online"
-			if om, _ := stats.GetOrRegisterOnlineMap(d.stats, name); om != nil {
-				userIP := sessionInbound.Source.Address.String()
-				om.AddIP(userIP)
-				context.AfterFunc(ctx, func() { om.RemoveIP(userIP) })
+			if p.Stats.UserOnline {
+				name := "user>>>" + user.Email + ">>>online"
+				if om, _ := d.stats.GetOrRegisterOnlineMap(name); om != nil {
+					userIP := sessionInbound.Source.Address.String()
+					om.AddIP(userIP)
+					context.AfterFunc(ctx, func() { om.RemoveIP(userIP) })
+				}
 			}
 		}
 	} else if sessionInbound != nil && d.Limiter != nil {
@@ -285,18 +275,11 @@ func (d *Dispatcher) shouldOverride(ctx context.Context, result officialdispatch
 	if domain == "" {
 		return false
 	}
-	for _, dd := range request.ExcludeForDomain {
-		if strings.HasPrefix(dd, "regexp:") {
-			re, err := regexp.Compile(dd[7:])
-			if err != nil {
-				continue
-			}
-			if re.MatchString(domain) {
-				return false
-			}
-		} else if strings.ToLower(domain) == dd {
-			return false
-		}
+	if request.ExcludeForDomain != nil && request.ExcludeForDomain.MatchAny(strings.ToLower(domain)) {
+		return false
+	}
+	if request.ExcludeForIP != nil && destination.Address.Family().IsIP() && request.ExcludeForIP.Match(destination.Address.IP()) {
+		return false
 	}
 	protocolString := result.Protocol()
 	if resComp, ok := result.(officialdispatcher.SnifferResultComposite); ok {
@@ -306,7 +289,7 @@ func (d *Dispatcher) shouldOverride(ctx context.Context, result officialdispatch
 		if strings.HasPrefix(protocolString, p) || strings.HasPrefix(p, protocolString) {
 			return true
 		}
-		if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && protocolString != "bittorrent" && p == "fakedns" &&
+		if fkr0, ok := d.fdns.(dnstypes.FakeDNSEngineRev0); ok && protocolString != "bittorrent" && p == "fakedns" &&
 			destination.Address.Family().IsIP() && fkr0.IsIPInIPPool(destination.Address) {
 			return true
 		}
@@ -319,7 +302,7 @@ func (d *Dispatcher) shouldOverride(ctx context.Context, result officialdispatch
 	return false
 }
 
-func (d *Dispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
+func (d *Dispatcher) Dispatch(ctx context.Context, destination net.Destination) (*buf.Link, error) {
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
@@ -363,7 +346,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, destination net.Destination) 
 					protocolStr = resComp.ProtocolForDomainResult()
 				}
 				isFakeIP := false
-				if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
+				if fkr0, ok := d.fdns.(dnstypes.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
 					isFakeIP = true
 				}
 				if sniffingRequest.RouteOnly && protocolStr != "fakedns" && protocolStr != "fakedns+others" && !isFakeIP {
@@ -378,7 +361,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, destination net.Destination) 
 	return inbound, nil
 }
 
-func (d *Dispatcher) applyInboundLinkLimits(ctx context.Context, si *session.Inbound, outbound *transport.Link) error {
+func (d *Dispatcher) applyInboundLinkLimits(ctx context.Context, si *session.Inbound, outbound *buf.Link) error {
 	if si == nil {
 		return nil
 	}
@@ -419,7 +402,7 @@ func (d *Dispatcher) applyInboundLinkLimits(ctx context.Context, si *session.Inb
 	return nil
 }
 
-func (d *Dispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
+func (d *Dispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *buf.Link) error {
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
@@ -462,7 +445,7 @@ func (d *Dispatcher) DispatchLink(ctx context.Context, destination net.Destinati
 				protocolStr = resComp.ProtocolForDomainResult()
 			}
 			isFakeIP := false
-			if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
+			if fkr0, ok := d.fdns.(dnstypes.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(ob.Target.Address) {
 				isFakeIP = true
 			}
 			if sniffingRequest.RouteOnly && protocolStr != "fakedns" && protocolStr != "fakedns+others" && !isFakeIP {
@@ -480,7 +463,7 @@ func (d *Dispatcher) sniffer(ctx context.Context, cReader *cachedReader, metadat
 	payload := buf.NewWithSize(32767)
 	defer payload.Release()
 
-	sniffer := officialdispatcher.NewSniffer(ctx)
+	sniffer := officialdispatcher.NewSniffer(d.fdns)
 	metaresult, metadataErr := sniffer.SniffMetadata(ctx)
 
 	if metadataOnly {
@@ -530,7 +513,7 @@ func (d *Dispatcher) sniffer(ctx context.Context, cReader *cachedReader, metadat
 	return contentResult, contentErr
 }
 
-func (d *Dispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+func (d *Dispatcher) routedDispatch(ctx context.Context, link *buf.Link, destination net.Destination) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 

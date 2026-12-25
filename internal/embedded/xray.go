@@ -10,11 +10,9 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/proxyman/command"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/core"
-	feature_inbound "github.com/xtls/xray-core/features/inbound"
-	feature_outbound "github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/stats"
 
 	mydispatcher "github.com/violetaini/relaydock-agent/internal/dispatcher"
 	"github.com/violetaini/relaydock-agent/internal/limiter"
@@ -24,7 +22,7 @@ type EmbeddedXray struct {
 	configPath            string
 	instance              *core.Instance
 	dispatcher            *mydispatcher.Dispatcher
-	statsManager          stats.Manager
+	statsManager          *stats.Instance
 	speedMonitor          *SpeedMonitor
 	suppressedInboundTags map[string]struct{}
 	mu                    sync.RWMutex
@@ -113,12 +111,10 @@ func (e *EmbeddedXray) Start() (retErr error) {
 		if err != nil {
 			return err
 		}
-		instance, err = e.safeNewInstance(pbConfig)
+		runtimeDispatcher = mydispatcher.New()
+		instance, err = e.safeNewInstance(pbConfig, runtimeDispatcher)
 		if err != nil {
 			return err
-		}
-		if feature := instance.GetFeature(mydispatcher.Type()); feature != nil {
-			runtimeDispatcher, _ = feature.(*mydispatcher.Dispatcher)
 		}
 		if len(snapshots) > 0 && (runtimeDispatcher == nil || runtimeDispatcher.Limiter == nil) {
 			_ = instance.Close()
@@ -139,7 +135,7 @@ func (e *EmbeddedXray) Start() (retErr error) {
 		}
 		e.mu.Lock()
 		e.instance = instance
-		e.statsManager, _ = instance.GetFeature(stats.ManagerType()).(stats.Manager)
+		e.statsManager = instance.Stats
 		e.dispatcher = runtimeDispatcher
 		e.mu.Unlock()
 		return nil
@@ -156,13 +152,14 @@ func (e *EmbeddedXray) Start() (retErr error) {
 	return nil
 }
 
-func (e *EmbeddedXray) safeNewInstance(pbConfig *core.Config) (inst *core.Instance, err error) {
+func (e *EmbeddedXray) safeNewInstance(pbConfig *core.Config, customDispatcher *mydispatcher.Dispatcher) (inst *core.Instance, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("xray core.New panicked: %v", r)
 		}
 	}()
-	inst, err = core.New(pbConfig)
+	ctx := core.WithCustomDispatcher(context.Background(), customDispatcher)
+	inst, err = core.NewWithContext(ctx, pbConfig)
 	return
 }
 
@@ -255,13 +252,12 @@ func (e *EmbeddedXray) AddUser(inboundTag string, user *protocol.User) error {
 	e.mu.RLock()
 	instance := e.instance
 	e.mu.RUnlock()
-	if instance == nil {
+	if instance == nil || instance.Inbound == nil {
 		return errNotRunning
 	}
 
-	ibm := instance.GetFeature(feature_inbound.ManagerType()).(feature_inbound.Manager)
 	ctx := context.Background()
-	handler, err := ibm.GetHandler(ctx, inboundTag)
+	handler, err := instance.Inbound.GetHandler(ctx, inboundTag)
 	if err != nil {
 		return err
 	}
@@ -275,13 +271,12 @@ func (e *EmbeddedXray) RemoveUser(inboundTag string, email string) error {
 	e.mu.RLock()
 	instance := e.instance
 	e.mu.RUnlock()
-	if instance == nil {
+	if instance == nil || instance.Inbound == nil {
 		return errNotRunning
 	}
 
-	ibm := instance.GetFeature(feature_inbound.ManagerType()).(feature_inbound.Manager)
 	ctx := context.Background()
-	handler, err := ibm.GetHandler(ctx, inboundTag)
+	handler, err := instance.Inbound.GetHandler(ctx, inboundTag)
 	if err != nil {
 		return err
 	}
@@ -295,20 +290,11 @@ func (e *EmbeddedXray) AddInbound(config *core.InboundHandlerConfig) error {
 	e.mu.RLock()
 	instance := e.instance
 	e.mu.RUnlock()
-	if instance == nil {
+	if instance == nil || instance.Inbound == nil {
 		return errNotRunning
 	}
 
-	ibm := instance.GetFeature(feature_inbound.ManagerType()).(feature_inbound.Manager)
-	rawHandler, err := core.CreateObject(instance, config)
-	if err != nil {
-		return err
-	}
-	handler, ok := rawHandler.(feature_inbound.Handler)
-	if !ok {
-		return errInvalidHandler
-	}
-	return ibm.AddHandler(context.Background(), handler)
+	return core.AddInboundHandler(instance, config)
 }
 
 // RemoveInbound removes an inbound handler by tag.
@@ -316,12 +302,11 @@ func (e *EmbeddedXray) RemoveInbound(tag string) error {
 	e.mu.RLock()
 	instance := e.instance
 	e.mu.RUnlock()
-	if instance == nil {
+	if instance == nil || instance.Inbound == nil {
 		return errNotRunning
 	}
 
-	ibm := instance.GetFeature(feature_inbound.ManagerType()).(feature_inbound.Manager)
-	return ibm.RemoveHandler(context.Background(), tag)
+	return instance.Inbound.RemoveHandler(context.Background(), tag)
 }
 
 // ListInbounds returns all inbound handler tags.
@@ -329,15 +314,14 @@ func (e *EmbeddedXray) ListInbounds() []string {
 	e.mu.RLock()
 	instance := e.instance
 	e.mu.RUnlock()
-	if instance == nil {
+	if instance == nil || instance.Inbound == nil {
 		return nil
 	}
 
-	ibm := instance.GetFeature(feature_inbound.ManagerType()).(feature_inbound.Manager)
-	handlers := ibm.ListHandlers(context.Background())
+	handlers := instance.Inbound.ListHandlers(context.Background())
 	tags := make([]string, 0, len(handlers))
 	for _, h := range handlers {
-		tags = append(tags, h.Tag())
+		tags = append(tags, h.Tag)
 	}
 	return tags
 }
@@ -347,20 +331,11 @@ func (e *EmbeddedXray) AddOutbound(config *core.OutboundHandlerConfig) error {
 	e.mu.RLock()
 	instance := e.instance
 	e.mu.RUnlock()
-	if instance == nil {
+	if instance == nil || instance.Outbound == nil {
 		return errNotRunning
 	}
 
-	obm := instance.GetFeature(feature_outbound.ManagerType()).(feature_outbound.Manager)
-	rawHandler, err := core.CreateObject(instance, config)
-	if err != nil {
-		return err
-	}
-	handler, ok := rawHandler.(feature_outbound.Handler)
-	if !ok {
-		return errInvalidHandler
-	}
-	return obm.AddHandler(context.Background(), handler)
+	return core.AddOutboundHandler(instance, config)
 }
 
 // RemoveOutbound removes an outbound handler by tag.
@@ -368,12 +343,11 @@ func (e *EmbeddedXray) RemoveOutbound(tag string) error {
 	e.mu.RLock()
 	instance := e.instance
 	e.mu.RUnlock()
-	if instance == nil {
+	if instance == nil || instance.Outbound == nil {
 		return errNotRunning
 	}
 
-	obm := instance.GetFeature(feature_outbound.ManagerType()).(feature_outbound.Manager)
-	return obm.RemoveHandler(context.Background(), tag)
+	return instance.Outbound.RemoveHandler(context.Background(), tag)
 }
 
 // GetTraffic returns a counter value by name pattern (e.g. "user>>>email>>>traffic>>>uplink").

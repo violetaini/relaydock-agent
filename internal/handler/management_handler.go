@@ -51,7 +51,7 @@ const (
 	agentUpgradeMetadataTimeout  = 8 * time.Second
 	agentUpgradeMetadataMaxBytes = 1 << 20
 	maxXrayInstallRequestBytes   = 4096
-	xrayInstallScript            = `set -euo pipefail
+	xrayInstallScript = `set -euo pipefail
 installer_path="$(mktemp)"
 cleanup() {
     rm -f "$installer_path"
@@ -63,6 +63,25 @@ if [ -n "${XRAY_TARGET_VERSION:-}" ]; then
     bash "$installer_path" install --version "$XRAY_TARGET_VERSION" --force
 else
     bash "$installer_path" install
+fi
+# Ensure external xray.service (which runs as nobody by default) stores Chitanda
+# anti-replay state on tmpfs (/run/chitanda-replay) instead of disk, avoiding
+# 10s periodic fsync stalls on cloud VPS volumes.
+if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
+    if [ -f /etc/systemd/system/xray.service ] || [ -f /lib/systemd/system/xray.service ] || [ -f /usr/lib/systemd/system/xray.service ]; then
+        mkdir -p /etc/systemd/system/xray.service.d
+        cat > /etc/systemd/system/xray.service.d/20-chitanda-replay.conf << 'CHITANDA_EOF'
+[Service]
+RuntimeDirectory=chitanda-replay
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment="CHITANDA_STATE_DIR=/run/chitanda-replay"
+CHITANDA_EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if systemctl is-active --quiet xray >/dev/null 2>&1; then
+            systemctl restart xray >/dev/null 2>&1 || true
+        fi
+    fi
 fi`
 )
 
@@ -4751,12 +4770,26 @@ func ensureAPIRoutingService(config map[string]interface{}) bool {
 	return true
 }
 
-func applyRoutingRulesHot(ctx context.Context, routingClient routercommand.RoutingServiceClient, routing map[string]interface{}) error {
+func (h *ManageHandler) targetExternalXrayVersion() string {
+	if h.embeddedXray != nil {
+		return ""
+	}
+	if status := h.currentXrayStatusLocked(); status != nil {
+		return strings.TrimSpace(status.Version)
+	}
+	return ""
+}
+
+func applyRoutingRulesHotForVersion(ctx context.Context, routingClient routercommand.RoutingServiceClient, routing map[string]interface{}, targetVersion string) error {
 	built, err := buildHotRoutingConfig(routing)
 	if err != nil {
 		return err
 	}
-	return applyBuiltRoutingConfigHot(ctx, routingClient, built, defaultXrayRoutingAddRuleMaxBytes)
+	return applyBuiltRoutingConfigHotForVersion(ctx, routingClient, built, defaultXrayRoutingAddRuleMaxBytes, targetVersion)
+}
+
+func applyRoutingRulesHot(ctx context.Context, routingClient routercommand.RoutingServiceClient, routing map[string]interface{}) error {
+	return applyRoutingRulesHotForVersion(ctx, routingClient, routing, "")
 }
 
 func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
@@ -4972,10 +5005,13 @@ func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer clients.Connection.Close()
-		if err := applyBuiltRoutingConfigHot(ctx, clients.Routing, built, defaultXrayRoutingAddRuleMaxBytes); err != nil {
-			if !isRoutingServiceUnavailableError(err) {
+		targetVersion := h.targetExternalXrayVersion()
+		if err := applyBuiltRoutingConfigHotForVersion(ctx, clients.Routing, built, defaultXrayRoutingAddRuleMaxBytes, targetVersion); err != nil {
+			if errors.Is(err, errLegacyRoutingRequiresRestart) {
+				log.Printf("[Manage] 外部 Xray 版本 (%s) 早于 v26.4.13 且包含 geosite/geoip 规则, 回退为落盘并重启 Xray 生效", targetVersion)
+			} else if !isRoutingServiceUnavailableError(err) {
 				rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 30*time.Second)
-				rollbackErr := applyRoutingRulesHot(rollbackCtx, clients.Routing, originalRouting)
+				rollbackErr := applyRoutingRulesHotForVersion(rollbackCtx, clients.Routing, originalRouting, targetVersion)
 				cancelRollback()
 				if rollbackErr != nil {
 					writeError(w, http.StatusConflict, fmt.Sprintf("Failed to hot-apply routing rules: %v; runtime rollback failed: %v", err, rollbackErr))
@@ -4983,22 +5019,23 @@ func (h *ManageHandler) manageRouting(w http.ResponseWriter, r *http.Request) {
 				}
 				writeError(w, http.StatusConflict, fmt.Sprintf("Failed to hot-apply routing rules: %v", err))
 				return
+			} else {
+				// 旧配置或导入配置可能未在 api.services 中启用 RoutingService；自动补全并回退到重启 Xray 生效，之后即可热更新。
+				log.Printf("[Manage] Xray RoutingService 不可用 (%v), 自动补充 api.services.RoutingService 并回退为重启 Xray 生效", err)
+				ensureAPIRoutingService(config)
 			}
-			// 旧配置或导入配置可能未在 api.services 中启用 RoutingService；自动补全并回退到重启 Xray 生效，之后即可热更新。
-			log.Printf("[Manage] Xray RoutingService 不可用 (%v), 自动补充 api.services.RoutingService 并回退为重启 Xray 生效", err)
-			ensureAPIRoutingService(config)
 		} else {
 			newContent, err := json.MarshalIndent(config, "", "  ")
 			if err != nil {
 				rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 30*time.Second)
-				_ = applyRoutingRulesHot(rollbackCtx, clients.Routing, originalRouting)
+				_ = applyRoutingRulesHotForVersion(rollbackCtx, clients.Routing, originalRouting, targetVersion)
 				cancelRollback()
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to marshal config: %v", err))
 				return
 			}
 			if err := writeXrayConfigAtomic(configPath, newContent); err != nil {
 				rollbackCtx, cancelRollback := context.WithTimeout(context.Background(), 30*time.Second)
-				rollbackErr := applyRoutingRulesHot(rollbackCtx, clients.Routing, originalRouting)
+				rollbackErr := applyRoutingRulesHotForVersion(rollbackCtx, clients.Routing, originalRouting, targetVersion)
 				cancelRollback()
 				if rollbackErr != nil {
 					writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to persist routing config: %v; runtime rollback failed: %v", err, rollbackErr))
@@ -5533,6 +5570,7 @@ func (h *ManageHandler) addInbound(ctx context.Context, handlerClient command.Ha
 	if err != nil {
 		return fmt.Errorf("failed to build inbound config: %w", err)
 	}
+	rawConfig = adaptInboundConfigForTargetVersion(rawConfig, h.targetExternalXrayVersion())
 
 	if tag, ok := inbound["tag"].(string); ok && tag != "" {
 		_, _ = handlerClient.RemoveInbound(ctx, &command.RemoveInboundRequest{
@@ -5554,19 +5592,9 @@ func (h *ManageHandler) removeInbound(ctx context.Context, handlerClient command
 }
 
 func (h *ManageHandler) addOutbound(ctx context.Context, handlerClient command.HandlerServiceClient, outbound map[string]interface{}) error {
-	outboundJSON, err := json.Marshal(outbound)
+	rawConfig, err := buildOutboundConfigForTargetVersion(outbound, h.targetExternalXrayVersion())
 	if err != nil {
-		return fmt.Errorf("failed to marshal outbound: %w", err)
-	}
-
-	outboundConfig := &conf.OutboundDetourConfig{}
-	if err := json.Unmarshal(outboundJSON, outboundConfig); err != nil {
-		return fmt.Errorf("failed to unmarshal outbound config: %w", err)
-	}
-
-	rawConfig, err := outboundConfig.Build()
-	if err != nil {
-		return fmt.Errorf("failed to build outbound config: %w", err)
+		return err
 	}
 
 	_, err = handlerClient.AddOutbound(ctx, &command.AddOutboundRequest{

@@ -3,15 +3,12 @@ package kcp
 import (
 	"context"
 	"io"
-	reflect "reflect"
 	"sync/atomic"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/dice"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -19,7 +16,7 @@ import (
 
 var globalConv = uint32(dice.RollUint16())
 
-func fetchInput(_ context.Context, input io.Reader, reader PacketReader, conn *Connection) {
+func fetchInput(input io.Reader, reader PacketReader, conn *Connection) {
 	cache := make(chan *buf.Buffer, 1024)
 	go func() {
 		for {
@@ -51,48 +48,9 @@ func DialKCP(ctx context.Context, dest net.Destination, streamSettings *internet
 	dest.Network = net.Network_UDP
 	errors.LogInfo(ctx, "dialing mKCP to ", dest)
 
-	conn, err := internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
+	conn, err := streamSettings.FinalMask.DialUDP(ctx, dest)
 	if err != nil {
-		return nil, errors.New("failed to dial to dest: ", err).AtWarning().Base(err)
-	}
-
-	if streamSettings.UdpmaskManager != nil {
-		switch c := conn.(type) {
-		case *internet.PacketConnWrapper:
-			pktConn, err := streamSettings.UdpmaskManager.WrapPacketConnClient(c.PacketConn)
-			if err != nil {
-				conn.Close()
-				return nil, errors.New("mask err").Base(err)
-			}
-			c.PacketConn = pktConn
-		case *net.UDPConn:
-			pktConn, err := streamSettings.UdpmaskManager.WrapPacketConnClient(c)
-			if err != nil {
-				conn.Close()
-				return nil, errors.New("mask err").Base(err)
-			}
-			conn = &internet.PacketConnWrapper{
-				PacketConn: pktConn,
-				Dest:       c.RemoteAddr().(*net.UDPAddr),
-			}
-		case *cnc.Connection:
-			fakeConn := &internet.FakePacketConn{Conn: c}
-			pktConn, err := streamSettings.UdpmaskManager.WrapPacketConnClient(fakeConn)
-			if err != nil {
-				conn.Close()
-				return nil, errors.New("mask err").Base(err)
-			}
-			conn = &internet.PacketConnWrapper{
-				PacketConn: pktConn,
-				Dest: &net.UDPAddr{
-					IP:   []byte{0, 0, 0, 0},
-					Port: 0,
-				},
-			}
-		default:
-			conn.Close()
-			return nil, errors.New("unknown conn ", reflect.TypeOf(c))
-		}
+		return nil, errors.New("failed to dial to dest: ", err).Base(err)
 	}
 
 	kcpSettings := streamSettings.ProtocolSettings.(*Config)
@@ -106,7 +64,7 @@ func DialKCP(ctx context.Context, dest net.Destination, streamSettings *internet
 		Conversation: conv,
 	}, conn, conn, kcpSettings)
 
-	go fetchInput(ctx, conn, reader, session)
+	go fetchInput(conn, reader, session)
 
 	var iConn stat.Connection = session
 
@@ -115,8 +73,4 @@ func DialKCP(ctx context.Context, dest net.Destination, streamSettings *internet
 	}
 
 	return iConn, nil
-}
-
-func init() {
-	common.Must(internet.RegisterTransportDialer(protocolName, DialKCP))
 }

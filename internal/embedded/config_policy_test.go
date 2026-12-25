@@ -11,8 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	feature_inbound "github.com/xtls/xray-core/features/inbound"
-
 	"github.com/violetaini/relaydock-agent/internal/limiter"
 )
 
@@ -184,8 +182,8 @@ func TestEmbeddedStartSuppressesLegacyWireGuardInboundWithoutPersistentState(t *
 			t.Errorf("Stop: %v", err)
 		}
 	})
-	manager, ok := xray.instance.GetFeature(feature_inbound.ManagerType()).(feature_inbound.Manager)
-	if !ok || manager == nil {
+	manager := xray.instance.Inbound
+	if manager == nil {
 		t.Fatal("embedded inbound manager is unavailable")
 	}
 	if _, err := manager.GetHandler(context.Background(), "legacy-wg"); err == nil {
@@ -252,8 +250,8 @@ func TestEmbeddedStartRestoresAndStartsWireGuardInboundWithCompleteState(t *test
 			t.Errorf("Stop: %v", err)
 		}
 	})
-	manager, ok := xray.instance.GetFeature(feature_inbound.ManagerType()).(feature_inbound.Manager)
-	if !ok || manager == nil {
+	manager := xray.instance.Inbound
+	if manager == nil {
 		t.Fatal("embedded inbound manager is unavailable")
 	}
 	if _, err := manager.GetHandler(context.Background(), "wg"); err != nil {

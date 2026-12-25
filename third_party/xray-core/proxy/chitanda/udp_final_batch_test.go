@@ -13,8 +13,7 @@ import (
 	"github.com/violetaini/chitanda/pkg/server"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 type terminalUDPBatchConn struct {
@@ -53,10 +52,10 @@ func TestNativeUDPProcessesDataBeforeTerminalReadError(t *testing.T) {
 	for _, readErr := range []error{io.EOF, io.ErrUnexpectedEOF, os.ErrDeadlineExceeded} {
 		t.Run(readErr.Error(), func(t *testing.T) {
 			var dispatches atomic.Int32
-			dispatcher := &mockTestDispatcher{dispatchFn: func(context.Context, xnet.Destination) (*transport.Link, error) {
+			dispatcher := &mockTestDispatcher{dispatchFn: func(context.Context, xnet.Destination) (*buf.Link, error) {
 				dispatches.Add(1)
 				r, w := pipe.New()
-				return &transport.Link{Reader: r, Writer: w}, nil
+				return &buf.Link{Reader: r, Writer: w}, nil
 			}}
 			h, err := newTestInboundHandler(t, newTestContextWithDispatcher(t, dispatcher), &InboundConfig{Psk: string(reviewKey), Path: "/last-batch", Transport: "stream"})
 			if err != nil {
@@ -93,7 +92,7 @@ func TestH3UDPFeedsDataBeforeTerminalReadError(t *testing.T) {
 	for _, mode := range []string{"h2", "h3", "auto"} {
 		for _, readErr := range []error{io.EOF, io.ErrUnexpectedEOF, os.ErrDeadlineExceeded} {
 			t.Run(mode+"/"+readErr.Error(), func(t *testing.T) {
-				dispatcher := &mockTestDispatcher{dispatchFn: func(context.Context, xnet.Destination) (*transport.Link, error) {
+				dispatcher := &mockTestDispatcher{dispatchFn: func(context.Context, xnet.Destination) (*buf.Link, error) {
 					t.Error("unauthenticated QUIC packet reached dispatcher")
 					return nil, errors.New("must not dispatch")
 				}}

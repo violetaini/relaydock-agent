@@ -52,7 +52,7 @@ func AddVLESSInbound(ctx context.Context, client command.HandlerServiceClient, t
 		tag,
 		receiverSettings(port, true),
 		serial.ToTypedMessage(&vlessin.Config{
-			Clients: []*protocol.User{
+			Users: []*protocol.User{
 				{
 					Level: 1,
 					Email: "client@vless.local",
@@ -205,11 +205,11 @@ func AddDokodemoInbound(ctx context.Context, client command.HandlerServiceClient
 		tag,
 		receiverSettings(port, false),
 		serial.ToTypedMessage(&dokodemo.Config{
-			Address:        cnetOrDomain("example.com"),
-			Port:           targetPort,
-			Networks:       []cnet.Network{cnet.Network_TCP, cnet.Network_UDP},
-			FollowRedirect: false,
-			UserLevel:      0,
+			RewriteAddress:  cnetOrDomain("example.com"),
+			RewritePort:     targetPort,
+			AllowedNetworks: []cnet.Network{cnet.Network_TCP, cnet.Network_UDP},
+			FollowRedirect:  false,
+			UserLevel:       0,
 		}),
 	)
 	_, err := client.AddInbound(ctx, &command.AddInboundRequest{Inbound: inbound})
@@ -222,13 +222,11 @@ func AddDNSInbound(ctx context.Context, client command.HandlerServiceClient, tag
 		tag,
 		receiverSettings(port, false),
 		serial.ToTypedMessage(&dns.Config{
-			Server: &cnet.Endpoint{
+			RewriteServer: &cnet.Endpoint{
 				Network: cnet.Network_UDP,
 				Address: cnetOrDomain("1.1.1.1"),
 				Port:    53,
 			},
-			Non_IPQuery: "drop",
-			BlockTypes:  []int32{65, 28},
 		}),
 	)
 	_, err := client.AddInbound(ctx, &command.AddInboundRequest{Inbound: inbound})

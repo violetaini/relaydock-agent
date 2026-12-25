@@ -5,13 +5,23 @@ import (
 	"io"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/platform"
 	creflect "github.com/xtls/xray-core/common/reflect"
-	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/core/configpb"
 	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/main/confloader"
 )
 
-func MergeConfigFromFiles(files []*core.ConfigSource) (string, error) {
+// UseStrictJSON, when true, makes JSON config decoders skip the custom
+// comment-stripping reader and parse input as strict RFC 8259 JSON.
+//
+// Enabled by setting the env variable xray.json.strict=true (or its normalized
+// form XRAY_JSON_STRICT=true). Default false preserves backward-compatible
+// behavior for human-edited configs that may contain comments or other
+// JSON5/JSONC syntax.
+var UseStrictJSON = platform.NewEnvFlag(platform.UseStrictJSON).GetValue(func() string { return "" }) == "true"
+
+func MergeConfigFromFiles(files []*configpb.ConfigSource) (string, error) {
 	c, err := mergeConfigs(files)
 	if err != nil {
 		return "", err
@@ -20,10 +30,10 @@ func MergeConfigFromFiles(files []*core.ConfigSource) (string, error) {
 	if j, ok := creflect.MarshalToJson(c, true); ok {
 		return j, nil
 	}
-	return "", errors.New("marshal to json failed.").AtError()
+	return "", errors.New("marshal to json failed.")
 }
 
-func mergeConfigs(files []*core.ConfigSource) (*conf.Config, error) {
+func mergeConfigs(files []*configpb.ConfigSource) (*conf.Config, error) {
 	cf := &conf.Config{}
 	for i, file := range files {
 		errors.LogInfo(context.Background(), "Reading config: ", file)
@@ -31,7 +41,11 @@ func mergeConfigs(files []*core.ConfigSource) (*conf.Config, error) {
 		if err != nil {
 			return nil, errors.New("failed to read config: ", file).Base(err)
 		}
-		c, err := ReaderDecoderByFormat[file.Format](r)
+		decoder := ReaderDecoderByFormat[file.Format]
+		if file.Format == "json" && UseStrictJSON {
+			decoder = DecodeJSONConfigStrict
+		}
+		c, err := decoder(r)
 		if err != nil {
 			return nil, errors.New("failed to decode config: ", file).Base(err)
 		}
@@ -44,7 +58,7 @@ func mergeConfigs(files []*core.ConfigSource) (*conf.Config, error) {
 	return cf, nil
 }
 
-func BuildConfig(files []*core.ConfigSource) (*core.Config, error) {
+func BuildConfig(files []*configpb.ConfigSource) (*configpb.Config, error) {
 	config, err := mergeConfigs(files)
 	if err != nil {
 		return nil, err
@@ -54,13 +68,8 @@ func BuildConfig(files []*core.ConfigSource) (*core.Config, error) {
 
 type readerDecoder func(io.Reader) (*conf.Config, error)
 
-var ReaderDecoderByFormat = make(map[string]readerDecoder)
-
-func init() {
-	ReaderDecoderByFormat["json"] = DecodeJSONConfig
-	ReaderDecoderByFormat["yaml"] = DecodeYAMLConfig
-	ReaderDecoderByFormat["toml"] = DecodeTOMLConfig
-
-	core.ConfigBuilderForFiles = BuildConfig
-	core.ConfigMergedFormFiles = MergeConfigFromFiles
+var ReaderDecoderByFormat = map[string]readerDecoder{
+	"json": DecodeJSONConfig,
+	"yaml": DecodeYAMLConfig,
+	"toml": DecodeTOMLConfig,
 }

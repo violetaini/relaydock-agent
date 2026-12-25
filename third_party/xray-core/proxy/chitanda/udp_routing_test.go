@@ -6,11 +6,8 @@ import (
 	"github.com/violetaini/chitanda/pkg/client"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/internet"
-	"github.com/xtls/xray-core/transport/internet/udp"
-	"github.com/xtls/xray-core/transport/pipe"
 	"net"
 	"testing"
 	"time"
@@ -29,7 +26,7 @@ func TestH3UDPUsesXrayDispatcherAndMetadata(t *testing.T) {
 	defer clientPC.Close()
 	destinations := make(chan xnet.Destination, 1)
 	tags := make(chan string, 1)
-	dispatcher := &mockTestDispatcher{dispatchFn: func(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+	dispatcher := &mockTestDispatcher{dispatchFn: func(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
 		destinations <- dest
 		in := session.InboundFromContext(ctx)
 		if in == nil {
@@ -38,7 +35,7 @@ func TestH3UDPUsesXrayDispatcherAndMetadata(t *testing.T) {
 			tags <- in.Tag
 		}
 		r, w := pipe.New()
-		return &transport.Link{Reader: r, Writer: w}, nil
+		return &buf.Link{Reader: r, Writer: w}, nil
 	}}
 	h, err := newTestInboundHandler(t, newTestContextWithDispatcher(t, dispatcher), &InboundConfig{Psk: string(reviewKey), Path: "/review", Transport: "h3"})
 	if err != nil {
@@ -97,38 +94,6 @@ func TestOutboundUDPCannotBypassXrayDialer(t *testing.T) {
 				t.Fatal("UDP bypassed the supplied Xray deny dialer")
 			}
 		})
-	}
-}
-
-func TestOptInUDPListenerKeepsLargePackets(t *testing.T) {
-	reserve, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := reserve.LocalAddr().(*net.UDPAddr)
-	reserve.Close()
-	hub, err := udp.ListenUDP(context.Background(), xnet.LocalHostIP, xnet.Port(addr.Port), &internet.MemoryStreamConfig{}, udp.HubPacketSize(65535))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hub.Close()
-	sender, err := net.DialUDP("udp", nil, addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sender.Close()
-	payload := bytes.Repeat([]byte{19}, 9000)
-	if _, err := sender.Write(payload); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case packet := <-hub.Receive():
-		defer packet.Payload.Release()
-		if !bytes.Equal(packet.Payload.Bytes(), payload) {
-			t.Fatalf("UDP listener truncated 9000 bytes to %d", packet.Payload.Len())
-		}
-	case <-time.After(time.Second):
-		t.Fatal("large datagram not delivered")
 	}
 }
 

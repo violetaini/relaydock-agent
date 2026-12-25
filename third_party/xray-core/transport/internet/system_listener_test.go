@@ -6,7 +6,6 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/sagernet/sing/common/control"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/transport/internet"
 )
@@ -14,14 +13,13 @@ import (
 func TestRegisterListenerController(t *testing.T) {
 	var gotFd uintptr
 
-	common.Must(internet.RegisterListenerController(func(network, address string, conn syscall.RawConn) error {
-		return control.Raw(conn, func(fd uintptr) error {
+	common.Must(internet.RegisterListenerController(func(network, address string, c syscall.RawConn) error {
+		return c.Control(func(fd uintptr) {
 			gotFd = fd
-			return nil
 		})
 	}))
 
-	conn, err := internet.ListenSystemPacket(context.Background(), &net.UDPAddr{
+	conn, err := internet.ListenSystemUDP(context.Background(), &net.UDPAddr{
 		IP: net.IPv4zero,
 	}, nil)
 	common.Must(err)

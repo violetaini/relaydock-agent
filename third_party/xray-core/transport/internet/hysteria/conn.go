@@ -1,15 +1,18 @@
 package hysteria
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/quicvarint"
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 type interConn struct {
@@ -18,144 +21,274 @@ type interConn struct {
 	remote net.Addr
 
 	client bool
-	mutex  sync.Mutex
-
-	user *protocol.MemoryUser
+	lock   chan struct{}
+	mu     sync.Mutex
 }
 
-func (i *interConn) User() *protocol.MemoryUser {
-	return i.user
+func (c *interConn) unlock() {
+	<-c.lock
 }
 
-func (i *interConn) Read(b []byte) (int, error) {
-	return i.stream.Read(b)
+func (c *interConn) Read(b []byte) (int, error) {
+	return c.stream.Read(b)
 }
 
-func (i *interConn) Write(b []byte) (int, error) {
-	if i.client {
-		i.mutex.Lock()
-		defer i.mutex.Unlock()
-		if i.client {
-			buf := make([]byte, 0, quicvarint.Len(FrameTypeTCPRequest)+len(b))
-			buf = quicvarint.Append(buf, FrameTypeTCPRequest)
-			buf = append(buf, b...)
-			_, err := i.stream.Write(buf)
-			if err != nil {
-				return 0, err
-			}
-			i.client = false
-			return len(b), nil
+func (c *interConn) Write(b []byte) (int, error) {
+	c.lock <- struct{}{}
+	defer c.unlock()
+
+	if c.client {
+		c.client = false
+		if _, err := c.stream.Write(append(quicvarint.Append(nil, FrameTypeTCPRequest), b...)); err != nil {
+			return 0, err
 		}
+		return len(b), nil
 	}
-
-	return i.stream.Write(b)
+	return c.stream.Write(b)
 }
 
-func (i *interConn) Close() error {
-	i.stream.CancelRead(0)
-	return i.stream.Close()
+func (c *interConn) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	select {
+	case c.lock <- struct{}{}:
+		defer c.unlock()
+	default:
+		c.stream.CancelRead(0)
+		c.stream.CancelWrite(0)
+		return nil
+	}
+	c.stream.CancelRead(0)
+	return c.stream.Close()
 }
 
-func (i *interConn) LocalAddr() net.Addr {
-	return i.local
+func (c *interConn) LocalAddr() net.Addr {
+	return c.local
 }
 
-func (i *interConn) RemoteAddr() net.Addr {
-	return i.remote
+func (c *interConn) RemoteAddr() net.Addr {
+	return c.remote
 }
 
-func (i *interConn) SetDeadline(t time.Time) error {
-	return i.stream.SetDeadline(t)
+func (c *interConn) SetDeadline(t time.Time) error {
+	return c.stream.SetDeadline(t)
 }
 
-func (i *interConn) SetReadDeadline(t time.Time) error {
-	return i.stream.SetReadDeadline(t)
+func (c *interConn) SetReadDeadline(t time.Time) error {
+	return c.stream.SetReadDeadline(t)
 }
 
-func (i *interConn) SetWriteDeadline(t time.Time) error {
-	return i.stream.SetWriteDeadline(t)
+func (c *interConn) SetWriteDeadline(t time.Time) error {
+	return c.stream.SetWriteDeadline(t)
 }
 
-type InterUdpConn struct {
-	conn   *quic.Conn
+type InterConn struct {
 	local  net.Addr
 	remote net.Addr
 
-	id uint32
-	ch chan []byte
+	id     uint32
+	ch     chan []byte
+	time   time.Time
+	mutex  sync.Mutex
+	closed atomic.Bool
 
-	closed    bool
-	closeFunc func()
-
-	last  time.Time
-	mutex sync.Mutex
-
-	user *protocol.MemoryUser
+	write func(p []byte) error
+	close func()
 }
 
-func (i *InterUdpConn) User() *protocol.MemoryUser {
-	return i.user
+func (c *InterConn) Time() time.Time {
+	c.mutex.Lock()
+	v := c.time
+	c.mutex.Unlock()
+	return v
 }
 
-func (i *InterUdpConn) SetLast() {
-	i.mutex.Lock()
-	defer i.mutex.Unlock()
-
-	i.last = time.Now()
+func (c *InterConn) Update() {
+	c.mutex.Lock()
+	c.time = time.Now()
+	c.mutex.Unlock()
 }
 
-func (i *InterUdpConn) GetLast() time.Time {
-	i.mutex.Lock()
-	defer i.mutex.Unlock()
-
-	return i.last
-}
-
-func (i *InterUdpConn) Read(p []byte) (int, error) {
-	b, ok := <-i.ch
-	if !ok {
-		return 0, io.EOF
+func (c *InterConn) Read(p []byte) (int, error) {
+	b, ok := <-c.ch
+	if ok {
+		c.Update()
+		return copy(p, b), nil
 	}
-	n := copy(p, b)
-	if n != len(b) {
-		return 0, io.ErrShortBuffer
-	}
-
-	i.SetLast()
-	return n, nil
+	return 0, io.EOF
 }
 
-func (i *InterUdpConn) Write(p []byte) (int, error) {
-	i.SetLast()
-
-	binary.BigEndian.PutUint32(p, i.id)
-	if err := i.conn.SendDatagram(p); err != nil {
+func (c *InterConn) Write(p []byte) (int, error) {
+	if c.closed.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	binary.BigEndian.PutUint32(p, c.id)
+	if err := c.write(p); err != nil {
 		return 0, err
 	}
+	c.Update()
 	return len(p), nil
 }
 
-func (i *InterUdpConn) Close() error {
-	i.closeFunc()
+func (c *InterConn) Close() error {
+	c.close()
 	return nil
 }
 
-func (i *InterUdpConn) LocalAddr() net.Addr {
-	return i.local
+func (c *InterConn) LocalAddr() net.Addr {
+	return c.local
 }
 
-func (i *InterUdpConn) RemoteAddr() net.Addr {
-	return i.remote
+func (c *InterConn) RemoteAddr() net.Addr {
+	return c.remote
 }
 
-func (i *InterUdpConn) SetDeadline(t time.Time) error {
+func (c *InterConn) SetDeadline(t time.Time) error {
 	return nil
 }
 
-func (i *InterUdpConn) SetReadDeadline(t time.Time) error {
+func (c *InterConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
-func (i *InterUdpConn) SetWriteDeadline(t time.Time) error {
+func (c *InterConn) SetWriteDeadline(t time.Time) error {
 	return nil
+}
+
+type udpSessionManager struct {
+	sync.RWMutex
+
+	ctx    context.Context
+	conn   *quic.Conn
+	m      map[uint32]*InterConn
+	next   uint32
+	closed bool
+
+	addConn        internet.ConnHandler
+	udpIdleTimeout time.Duration
+}
+
+func (m *udpSessionManager) close(udpConn *InterConn) {
+	if !udpConn.closed.Swap(true) {
+		close(udpConn.ch)
+		delete(m.m, udpConn.id)
+	}
+}
+
+func (m *udpSessionManager) clean() {
+	ticker := time.NewTicker(idleCleanupInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case now := <-ticker.C:
+			m.Lock()
+			for _, udpConn := range m.m {
+				if now.Sub(udpConn.Time()) > m.udpIdleTimeout {
+					m.close(udpConn)
+				}
+			}
+			m.Unlock()
+		}
+	}
+}
+
+func (m *udpSessionManager) run() {
+	for {
+		d, err := m.conn.ReceiveDatagram(m.ctx)
+		if err != nil {
+			break
+		}
+
+		if len(d) < 4 {
+			continue
+		}
+		id := binary.BigEndian.Uint32(d[:4])
+
+		m.feed(id, d)
+	}
+
+	m.Lock()
+	defer m.Unlock()
+
+	m.closed = true
+
+	for _, udpConn := range m.m {
+		m.close(udpConn)
+	}
+}
+
+func (m *udpSessionManager) udp() (*InterConn, error) {
+	m.Lock()
+	defer m.Unlock()
+
+	if m.closed {
+		return nil, errors.New("closed")
+	}
+
+	udpConn := &InterConn{
+		local:  m.conn.LocalAddr(),
+		remote: m.conn.RemoteAddr(),
+
+		id: m.next,
+		ch: make(chan []byte, udpMessageChanSize),
+	}
+	udpConn.write = m.conn.SendDatagram
+	udpConn.close = func() {
+		m.Lock()
+		m.close(udpConn)
+		m.Unlock()
+	}
+	m.m[m.next] = udpConn
+	m.next++
+
+	return udpConn, nil
+}
+
+func (m *udpSessionManager) feed(id uint32, d []byte) {
+	m.RLock()
+	udpConn, ok := m.m[id]
+	if ok {
+		select {
+		case udpConn.ch <- d:
+		default:
+		}
+		m.RUnlock()
+		return
+	}
+	m.RUnlock()
+
+	if m.addConn == nil {
+		return
+	}
+
+	m.Lock()
+	defer m.Unlock()
+
+	udpConn, ok = m.m[id]
+	if !ok {
+		udpConn = &InterConn{
+			local:  m.conn.LocalAddr(),
+			remote: m.conn.RemoteAddr(),
+
+			id:   id,
+			ch:   make(chan []byte, udpMessageChanSize),
+			time: time.Now(),
+		}
+		udpConn.write = m.conn.SendDatagram
+		udpConn.close = func() {
+			m.Lock()
+			m.close(udpConn)
+			m.Unlock()
+		}
+		m.m[id] = udpConn
+		m.addConn(m.ctx, udpConn)
+	}
+
+	select {
+	case udpConn.ch <- d:
+	default:
+	}
 }

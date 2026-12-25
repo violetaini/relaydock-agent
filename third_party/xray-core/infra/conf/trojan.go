@@ -12,80 +12,48 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/proxy/trojan"
 	"google.golang.org/protobuf/proto"
 )
 
-// TrojanServerTarget is configuration of a single trojan server
-type TrojanServerTarget struct {
-	Address  *Address `json:"address"`
-	Port     uint16   `json:"port"`
-	Level    byte     `json:"level"`
-	Email    string   `json:"email"`
-	Password string   `json:"password"`
-	Flow     string   `json:"flow"`
-}
-
 // TrojanClientConfig is configuration of trojan servers
 type TrojanClientConfig struct {
-	Address  *Address              `json:"address"`
-	Port     uint16                `json:"port"`
-	Level    byte                  `json:"level"`
-	Email    string                `json:"email"`
-	Password string                `json:"password"`
-	Flow     string                `json:"flow"`
-	Servers  []*TrojanServerTarget `json:"servers"`
+	Address  Address `json:"address"`
+	Port     uint16  `json:"port"`
+	Level    byte    `json:"level"`
+	Email    string  `json:"email"`
+	Password string  `json:"password"`
+
+	LegacyServers json.RawMessage `json:"servers"` // removed legacy nested format
 }
 
 // Build implements Buildable
 func (c *TrojanClientConfig) Build() (proto.Message, error) {
+	if c.LegacyServers != nil {
+		return nil, errors.PrintRemovedFeatureError(`Trojan outbound "settings.servers"`, `flat "settings" ("address", "port", ... directly in "settings")`)
+	}
 	errors.PrintNonRemovalDeprecatedFeatureWarning("Trojan (with no Flow, etc.)", "VLESS with Flow & Seed")
-
-	if c.Address != nil {
-		c.Servers = []*TrojanServerTarget{
-			{
-				Address:  c.Address,
-				Port:     c.Port,
-				Level:    c.Level,
-				Email:    c.Email,
-				Password: c.Password,
-				Flow:     c.Flow,
-			},
-		}
-	}
-	if len(c.Servers) != 1 {
-		return nil, errors.New(`Trojan settings: "servers" should have one and only one member. Multiple endpoints in "servers" should use multiple Trojan outbounds and routing balancer instead`)
-	}
 
 	config := &trojan.ClientConfig{}
 
-	for _, rec := range c.Servers {
-		if rec.Address == nil {
-			return nil, errors.New("Trojan server address is not set.")
-		}
-		if rec.Port == 0 {
-			return nil, errors.New("Invalid Trojan port.")
-		}
-		if rec.Password == "" {
-			return nil, errors.New("Trojan password is not specified.")
-		}
-		if rec.Flow != "" {
-			return nil, errors.PrintRemovedFeatureError(`Flow for Trojan`, ``)
-		}
+	if c.Port == 0 {
+		return nil, errors.New("Invalid Trojan port.")
+	}
+	if c.Password == "" {
+		return nil, errors.New("Trojan password is not specified.")
+	}
 
-		config.Server = &protocol.ServerEndpoint{
-			Address: rec.Address.Build(),
-			Port:    uint32(rec.Port),
-			User: &protocol.User{
-				Level: uint32(rec.Level),
-				Email: rec.Email,
-				Account: serial.ToTypedMessage(&trojan.Account{
-					Password: rec.Password,
-				}),
-			},
-		}
-
-		break
+	config.Server = &protocol.ServerEndpoint{
+		Address: c.Address.Build(),
+		Port:    uint32(c.Port),
+		User: &protocol.User{
+			Level: uint32(c.Level),
+			Email: c.Email,
+			Account: serial.ToTypedMessage(&trojan.Account{
+				Password: c.Password,
+			}),
+		},
 	}
 
 	return config, nil
@@ -106,11 +74,11 @@ type TrojanUserConfig struct {
 	Password string `json:"password"`
 	Level    byte   `json:"level"`
 	Email    string `json:"email"`
-	Flow     string `json:"flow"`
 }
 
 // TrojanServerConfig is Inbound configuration
 type TrojanServerConfig struct {
+	Users     []*TrojanUserConfig      `json:"users"`
 	Clients   []*TrojanUserConfig      `json:"clients"`
 	Fallbacks []*TrojanInboundFallback `json:"fallbacks"`
 }
@@ -119,14 +87,16 @@ type TrojanServerConfig struct {
 func (c *TrojanServerConfig) Build() (proto.Message, error) {
 	errors.PrintNonRemovalDeprecatedFeatureWarning("Trojan (with no Flow, etc.)", "VLESS with Flow & Seed")
 
-	config := &trojan.ServerConfig{
-		Users: make([]*protocol.User, len(c.Clients)),
+	if c.Clients != nil {
+		c.Users = c.Clients
 	}
 
-	for idx, rawUser := range c.Clients {
-		if rawUser.Flow != "" {
-			return nil, errors.PrintRemovedFeatureError(`Flow for Trojan`, ``)
-		}
+	config := &trojan.ServerConfig{
+		Users: make([]*protocol.User, len(c.Users)),
+	}
+
+	processClient := func(idx int) error {
+		rawUser := c.Users[idx]
 
 		config.Users[idx] = &protocol.User{
 			Level: uint32(rawUser.Level),
@@ -135,6 +105,10 @@ func (c *TrojanServerConfig) Build() (proto.Message, error) {
 				Password: rawUser.Password,
 			}),
 		}
+		return nil
+	}
+	if err := task.ParallelForN(len(c.Users), processClient); err != nil {
+		return nil, err
 	}
 
 	for _, fb := range c.Fallbacks {

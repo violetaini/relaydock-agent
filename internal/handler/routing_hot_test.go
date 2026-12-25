@@ -17,6 +17,7 @@ import (
 	"github.com/violetaini/relaydock-agent/internal/xrpc"
 	xrouter "github.com/xtls/xray-core/app/router"
 	routercommand "github.com/xtls/xray-core/app/router/command"
+	"github.com/xtls/xray-core/common/geodata"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -215,12 +216,16 @@ func (s *agentRecordingRoutingServer) AddRule(_ context.Context, request *router
 	return &routercommand.AddRuleResponse{}, nil
 }
 
-func makeAgentSyntheticDomains(prefix string, count int) []*xrouter.Domain {
-	out := make([]*xrouter.Domain, 0, count)
+func makeAgentSyntheticDomains(prefix string, count int) []*geodata.DomainRule {
+	out := make([]*geodata.DomainRule, 0, count)
 	for i := 0; i < count; i++ {
-		out = append(out, &xrouter.Domain{
-			Type:  xrouter.Domain_Domain,
-			Value: fmt.Sprintf("%s-%06d.example.com", prefix, i),
+		out = append(out, &geodata.DomainRule{
+			Value: &geodata.DomainRule_Custom{
+				Custom: &geodata.Domain{
+					Type:  geodata.Domain_Domain,
+					Value: fmt.Sprintf("%s-%06d.example.com", prefix, i),
+				},
+			},
 		})
 	}
 	return out

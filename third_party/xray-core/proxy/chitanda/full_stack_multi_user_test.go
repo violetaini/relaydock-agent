@@ -10,9 +10,6 @@ import (
 
 	"github.com/violetaini/chitanda/pkg/client"
 	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/stats"
-	_ "github.com/xtls/xray-core/main/distro/all"
-	_ "github.com/xtls/xray-core/main/json"
 )
 
 // Exercise real Xray JSON loading, inbound routing, policy and stats rather
@@ -129,8 +126,8 @@ func TestChitandaFullStackMultiUserAccounting(t *testing.T) {
 		c.Close()
 	}
 
-	manager, ok := instance.GetFeature(stats.ManagerType()).(stats.Manager)
-	if !ok {
+	manager := instance.Stats
+	if manager == nil {
 		t.Fatal("Xray stats manager unavailable")
 	}
 	for _, user := range []struct {

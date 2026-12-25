@@ -9,7 +9,6 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/transport"
 
 	"github.com/violetaini/relaydock-agent/internal/limiter"
 )
@@ -183,7 +182,7 @@ func TestDispatchLinkRejectsAndClosesUnknownWireGuardSource(t *testing.T) {
 	ctx := session.ContextWithInbound(context.Background(), inbound)
 	reader := &dispatcherTestReader{}
 	writer := &dispatcherTestWriter{}
-	link := &transport.Link{Reader: reader, Writer: writer}
+	link := &buf.Link{Reader: reader, Writer: writer}
 
 	err := d.DispatchLink(ctx, net.TCPDestination(net.ParseAddress("192.0.2.1"), 443), link)
 	if err == nil || !strings.Contains(err.Error(), "unmapped WireGuard source") {
@@ -254,7 +253,7 @@ func TestDispatchLinkAppliesSharedInboundLimitToAnonymousTraffic(t *testing.T) {
 	const tag = "forward-42-hop-0"
 	l.AddInboundLimiterWithSharedLimit(tag, 1<<20, true, nil)
 	d := &Dispatcher{Limiter: l}
-	link := &transport.Link{Reader: &dispatcherTestReader{}, Writer: &dispatcherTestWriter{}}
+	link := &buf.Link{Reader: &dispatcherTestReader{}, Writer: &dispatcherTestWriter{}}
 
 	d.limitAnonymousDispatchLink(tag, link)
 
@@ -310,7 +309,7 @@ func TestDispatchLinkDisablesVisionSpliceWhenRateOrAutoSpeedActive(t *testing.T)
 		User:          &protocol.MemoryUser{Email: "alice__limited"},
 		Source:        net.TCPDestination(net.ParseAddress("192.0.2.1"), 10001),
 	}
-	linkLimited := &transport.Link{Reader: &dispatcherTestReader{}, Writer: &dispatcherTestWriter{}}
+	linkLimited := &buf.Link{Reader: &dispatcherTestReader{}, Writer: &dispatcherTestWriter{}}
 	if err := d.applyInboundLinkLimits(context.Background(), siLimited, linkLimited); err != nil {
 		t.Fatalf("applyInboundLinkLimits limited: %v", err)
 	}
@@ -328,7 +327,7 @@ func TestDispatchLinkDisablesVisionSpliceWhenRateOrAutoSpeedActive(t *testing.T)
 		User:          &protocol.MemoryUser{Email: "alice__auto"},
 		Source:        net.TCPDestination(net.ParseAddress("192.0.2.2"), 10002),
 	}
-	if err := d.applyInboundLinkLimits(context.Background(), siAuto, &transport.Link{
+	if err := d.applyInboundLinkLimits(context.Background(), siAuto, &buf.Link{
 		Reader: &dispatcherTestReader{},
 		Writer: &dispatcherTestWriter{},
 	}); err != nil {
@@ -345,7 +344,7 @@ func TestDispatchLinkDisablesVisionSpliceWhenRateOrAutoSpeedActive(t *testing.T)
 		User:          &protocol.MemoryUser{Email: "alice__unlimited"},
 		Source:        net.TCPDestination(net.ParseAddress("192.0.2.3"), 10003),
 	}
-	if err := d.applyInboundLinkLimits(context.Background(), siUnlimited, &transport.Link{
+	if err := d.applyInboundLinkLimits(context.Background(), siUnlimited, &buf.Link{
 		Reader: &dispatcherTestReader{},
 		Writer: &dispatcherTestWriter{},
 	}); err != nil {
@@ -361,7 +360,7 @@ func TestDispatchLinkDisablesVisionSpliceWhenRateOrAutoSpeedActive(t *testing.T)
 		CanSpliceCopy: 2,
 		Source:        net.TCPDestination(net.ParseAddress("192.0.2.4"), 10004),
 	}
-	if err := d.applyInboundLinkLimits(context.Background(), siForward, &transport.Link{
+	if err := d.applyInboundLinkLimits(context.Background(), siForward, &buf.Link{
 		Reader: &dispatcherTestReader{},
 		Writer: &dispatcherTestWriter{},
 	}); err != nil {

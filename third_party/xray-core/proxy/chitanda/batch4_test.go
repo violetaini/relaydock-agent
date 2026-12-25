@@ -10,26 +10,24 @@ import (
 	"time"
 
 	"github.com/violetaini/chitanda/pkg/server"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/routing"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
+	xruntime "github.com/xtls/xray-core/core/runtime"
 )
 
 func newTestContextWithDispatcher(t *testing.T, disp routing.Dispatcher) context.Context {
-	v, err := core.New(&core.Config{})
-	if err != nil {
-		t.Fatalf("core.New: %v", err)
-	}
+	v := xruntime.NewInstance(context.Background())
+	v.Policy = new(policy.Instance)
+	v.Stats = new(stats.Instance)
 	if disp == nil {
 		disp = &mockTestDispatcher{}
 	}
-	if err := v.AddFeature(disp); err != nil {
-		t.Fatalf("AddFeature: %v", err)
-	}
-	return context.WithValue(context.Background(), core.XrayKey(1), v)
+	v.Dispatcher = disp
+	return v.Ctx
 }
 
 func TestH3InboundInitialization(t *testing.T) {
@@ -181,12 +179,12 @@ func TestH3AndPlainUDPDemuxing(t *testing.T) {
 	psk := []byte("test-psk-must-be-at-least-32-bytes-long!!")
 	var plainDispatched atomic.Bool
 	mockDispatcher := &mockTestDispatcher{
-		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
 			if dest.Network == xnet.Network_UDP && dest.Address.String() == "8.8.8.8" {
 				plainDispatched.Store(true)
 			}
 			pReader, pWriter := pipe.New()
-			return &transport.Link{Reader: pReader, Writer: pWriter}, nil
+			return &buf.Link{Reader: pReader, Writer: pWriter}, nil
 		},
 	}
 
@@ -286,12 +284,12 @@ func TestH3AndPlainUDPDemuxing(t *testing.T) {
 	// 2. Stream Inbound handles Plain-UDP packets via dispatcher and refuses QUIC packets.
 	var streamDispatchCount atomic.Int32
 	mockDispatcherStream := &mockTestDispatcher{
-		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+		dispatchFn: func(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
 			if dest.Network == xnet.Network_UDP && dest.Address.String() == "8.8.8.8" {
 				streamDispatchCount.Add(1)
 			}
 			pReader, pWriter := pipe.New()
-			return &transport.Link{Reader: pReader, Writer: pWriter}, nil
+			return &buf.Link{Reader: pReader, Writer: pWriter}, nil
 		},
 	}
 	ctxStream := newTestContextWithDispatcher(t, mockDispatcherStream)
@@ -341,25 +339,21 @@ func TestH3AndPlainUDPDemuxing(t *testing.T) {
 }
 
 type mockTestDispatcher struct {
-	dispatchFn func(ctx context.Context, dest xnet.Destination) (*transport.Link, error)
-}
-
-func (m *mockTestDispatcher) Type() interface{} {
-	return routing.DispatcherType()
+	dispatchFn func(ctx context.Context, dest xnet.Destination) (*buf.Link, error)
 }
 
 func (m *mockTestDispatcher) Start() error { return nil }
 func (m *mockTestDispatcher) Close() error { return nil }
 
-func (m *mockTestDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
+func (m *mockTestDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*buf.Link, error) {
 	if m.dispatchFn != nil {
 		return m.dispatchFn(ctx, dest)
 	}
 	pReader, pWriter := pipe.New()
-	return &transport.Link{Reader: pReader, Writer: pWriter}, nil
+	return &buf.Link{Reader: pReader, Writer: pWriter}, nil
 }
 
-func (m *mockTestDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *transport.Link) error {
+func (m *mockTestDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *buf.Link) error {
 	return nil
 }
 

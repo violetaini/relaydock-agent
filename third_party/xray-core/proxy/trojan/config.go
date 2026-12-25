@@ -1,9 +1,11 @@
 package trojan
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/xtls/xray-core/common"
@@ -14,6 +16,9 @@ import (
 type MemoryAccount struct {
 	Password string
 	Key      []byte
+
+	Ctx    context.Context
+	Cancel context.CancelFunc
 }
 
 // AsAccount implements protocol.AsAccount.

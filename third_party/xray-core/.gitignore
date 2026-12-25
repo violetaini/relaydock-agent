@@ -66,6 +66,3 @@ ehthumbs.db
 # Other common ignores
 *.bak
 *.tmp
-!main/distro/debug/debug.go
-!common/buf/data/
-!common/buf/data/*.dat

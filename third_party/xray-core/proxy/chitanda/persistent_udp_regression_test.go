@@ -5,8 +5,7 @@ import (
 	"github.com/violetaini/chitanda/pkg/server"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 	"net"
 	"path/filepath"
 	"sync/atomic"
@@ -31,10 +30,10 @@ func TestPlainUDPFullPacketReplayAfterHandlerRecreation(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "replay.cache")
 	for round := 0; round < 2; round++ {
 		var calls atomic.Int32
-		d := &mockTestDispatcher{dispatchFn: func(context.Context, xnet.Destination) (*transport.Link, error) {
+		d := &mockTestDispatcher{dispatchFn: func(context.Context, xnet.Destination) (*buf.Link, error) {
 			calls.Add(1)
 			r, w := pipe.New()
-			return &transport.Link{Reader: r, Writer: w}, nil
+			return &buf.Link{Reader: r, Writer: w}, nil
 		}}
 		h, err := newTestInboundHandler(t, newTestContextWithDispatcher(t, d), &InboundConfig{Psk: string(psk), ServerId: "replay-node", Path: "/audit", Transport: "stream", ReplayFile: state})
 		if err != nil {

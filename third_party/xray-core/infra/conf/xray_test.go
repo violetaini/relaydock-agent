@@ -1,6 +1,7 @@
 package conf_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -10,13 +11,14 @@ import (
 	"github.com/xtls/xray-core/app/log"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/app/router"
-	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/geodata"
 	clog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
-	core "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/core/configpb"
 	. "github.com/xtls/xray-core/infra/conf"
+	"github.com/xtls/xray-core/proxy/vless"
 	"github.com/xtls/xray-core/proxy/vmess"
 	"github.com/xtls/xray-core/proxy/vmess/inbound"
 	"github.com/xtls/xray-core/transport/internet"
@@ -41,7 +43,7 @@ func TestXrayConfig(t *testing.T) {
 			Input: `{
 				"log": {
 					"access": "/var/log/xray/access.log",
-					"loglevel": "error",
+					"logLevel": "error",
 					"error": "/var/log/xray/error.log"
 				},
 				"inbounds": [{
@@ -79,7 +81,7 @@ func TestXrayConfig(t *testing.T) {
 				}
 			}`,
 			Parser: createParser(),
-			Output: &core.Config{
+			Output: &configpb.Config{
 				App: []*serial.TypedMessage{
 					serial.ToTypedMessage(&log.Config{
 						ErrorLogType:  log.LogType_File,
@@ -89,18 +91,16 @@ func TestXrayConfig(t *testing.T) {
 						AccessLogPath: "/var/log/xray/access.log",
 					}),
 					serial.ToTypedMessage(&dispatcher.Config{}),
-					serial.ToTypedMessage(&proxyman.InboundConfig{}),
 					serial.ToTypedMessage(&proxyman.OutboundConfig{}),
 					serial.ToTypedMessage(&router.Config{
 						DomainStrategy: router.Config_AsIs,
 						Rule: []*router.RoutingRule{
 							{
-								Geoip: []*router.GeoIP{
+								Ip: []*geodata.IPRule{
 									{
-										Cidr: []*router.CIDR{
-											{
-												Ip:     []byte{10, 0, 0, 0},
-												Prefix: 8,
+										Value: &geodata.IPRule_Custom{
+											Custom: &geodata.CIDRRule{
+												Cidr: &geodata.CIDR{Ip: []byte{10, 0, 0, 0}, Prefix: 8},
 											},
 										},
 									},
@@ -111,8 +111,9 @@ func TestXrayConfig(t *testing.T) {
 							},
 						},
 					}),
+					serial.ToTypedMessage(&proxyman.InboundConfig{}),
 				},
-				Inbound: []*core.InboundHandlerConfig{
+				Inbound: []*configpb.InboundHandlerConfig{
 					{
 						ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
 							PortList: &net.PortList{Range: []*net.PortRange{{
@@ -157,49 +158,184 @@ func TestXrayConfig(t *testing.T) {
 	})
 }
 
-func TestMuxConfig_Build(t *testing.T) {
-	tests := []struct {
+func TestSniffingConfig_Build(t *testing.T) {
+	config := &SniffingConfig{
+		Enabled:         true,
+		DestOverride:    StringList{"http", "tls"},
+		DomainsExcluded: StringList{"full:api.example.com", "domain:blocked.example", "regexp:^test[0-9]+\\.internal$"},
+		IPsExcluded:     StringList{"192.168.1.1", "2001:db8::/32"},
+		MetadataOnly:    true,
+		RouteOnly:       true,
+	}
+
+	built, err := config.Build()
+	if err != nil {
+		t.Fatalf("SniffingConfig.Build() failed: %v", err)
+	}
+
+	if !built.Enabled || !built.MetadataOnly || !built.RouteOnly {
+		t.Fatalf("SniffingConfig.Build() lost sniffing flags: %+v", built)
+	}
+	if len(built.DestinationOverride) != 2 {
+		t.Fatalf("SniffingConfig.Build() lost destination overrides: %+v", built.DestinationOverride)
+	}
+	if len(built.DomainsExcluded) != 3 {
+		t.Fatalf("SniffingConfig.Build() produced %d domain rules", len(built.DomainsExcluded))
+	}
+	if len(built.IpsExcluded) != 2 {
+		t.Fatalf("SniffingConfig.Build() produced %d ip rules", len(built.IpsExcluded))
+	}
+
+	want := []struct {
+		ruleType geodata.Domain_Type
+		value    string
+	}{
+		{ruleType: geodata.Domain_Full, value: "api.example.com"},
+		{ruleType: geodata.Domain_Domain, value: "blocked.example"},
+		{ruleType: geodata.Domain_Regex, value: "^test[0-9]+\\.internal$"},
+	}
+	for i, tc := range want {
+		rule := built.DomainsExcluded[i].GetCustom()
+		if rule == nil {
+			t.Fatalf("SniffingConfig.Build() produced a non-custom rule at index %d", i)
+		}
+		if rule.Type != tc.ruleType || rule.Value != tc.value {
+			t.Fatalf("SniffingConfig.Build() produced wrong rule at index %d: got (%v, %q), want (%v, %q)", i, rule.Type, rule.Value, tc.ruleType, tc.value)
+		}
+	}
+
+	wantIPs := []struct {
+		ip     []byte
+		prefix uint32
+	}{
+		{ip: []byte(net.ParseAddress("192.168.1.1").IP()), prefix: 32},
+		{ip: []byte(net.ParseAddress("2001:db8::").IP()), prefix: 32},
+	}
+	for i, tc := range wantIPs {
+		rule := built.IpsExcluded[i].GetCustom()
+		if rule == nil {
+			t.Fatalf("SniffingConfig.Build() produced a non-custom ip rule at index %d", i)
+		}
+		cidr := rule.GetCidr()
+		if cidr == nil {
+			t.Fatalf("SniffingConfig.Build() produced a custom ip rule without cidr at index %d", i)
+		}
+		if !reflect.DeepEqual(cidr.Ip, tc.ip) || cidr.Prefix != tc.prefix {
+			t.Fatalf("SniffingConfig.Build() produced wrong ip rule at index %d: got (%v, %d), want (%v, %d)", i, cidr.Ip, cidr.Prefix, tc.ip, tc.prefix)
+		}
+	}
+}
+
+func TestMultiplexConfig_Build(t *testing.T) {
+	for _, tc := range []struct {
 		name   string
 		fields string
-		want   *proxyman.MultiplexingConfig
+		want   *vless.Multiplex
+		bad    bool
 	}{
-		{"default", `{"enabled": true, "concurrency": 16}`, &proxyman.MultiplexingConfig{
-			Enabled:         true,
-			Concurrency:     16,
-			XudpConcurrency: 0,
-			XudpProxyUDP443: "reject",
-		}},
-		{"empty def", `{}`, &proxyman.MultiplexingConfig{
-			Enabled:         false,
-			Concurrency:     0,
-			XudpConcurrency: 0,
-			XudpProxyUDP443: "reject",
-		}},
-		{"not enable", `{"enabled": false, "concurrency": 4}`, &proxyman.MultiplexingConfig{
-			Enabled:         false,
-			Concurrency:     4,
-			XudpConcurrency: 0,
-			XudpProxyUDP443: "reject",
-		}},
-		{"forbidden", `{"enabled": false, "concurrency": -1}`, &proxyman.MultiplexingConfig{
-			Enabled:         false,
-			Concurrency:     -1,
-			XudpConcurrency: 0,
-			XudpProxyUDP443: "reject",
-		}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			m := &MuxConfig{}
-			common.Must(json.Unmarshal([]byte(tt.fields), m))
-			if got, _ := m.Build(); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("MuxConfig.Build() = %v, want %v", got, tt.want)
+		{name: "empty", fields: `{}`},
+		{name: "both zero", fields: `{"maxInnerConns":0,"xudpMaxInnerConns":0}`},
+		{name: "regular pool with zero reuse limit", fields: `{"maxInnerConns":4,"maxReuseTimes":0}`, want: &vless.Multiplex{MaxInnerConns: 4, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"}},
+		{name: "regular pool with maxReuseTimes", fields: `{"maxInnerConns":4,"maxReuseTimes":128}`, want: &vless.Multiplex{MaxInnerConns: 4, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject", MaxReuseTimes: 128}},
+		{name: "XUDP only", fields: `{"xudpMaxInnerConns":8}`, want: &vless.Multiplex{XudpMaxInnerConns: 8, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"}},
+		{name: "negative maxInnerConns", fields: `{"maxInnerConns":-1,"xudpMaxInnerConns":8}`, bad: true},
+		{name: "negative XUDP maxInnerConns", fields: `{"maxInnerConns":4,"xudpMaxInnerConns":-1}`, bad: true},
+		{name: "separate reuse limits", fields: `{"maxInnerConns":4,"xudpMaxInnerConns":8,"maxReuseTimes":32,"xudpMaxReuseTimes":64}`, want: &vless.Multiplex{MaxInnerConns: 4, XudpMaxInnerConns: 8, MaxReuseTimes: 32, XudpMaxReuseTimes: 64, XudpProxyUDP443: "reject"}},
+		{name: "negative XUDP reuse limit", fields: `{"xudpMaxInnerConns":8,"xudpMaxReuseTimes":-1}`, bad: true},
+		{name: "negative maxReuseTimes", fields: `{"maxInnerConns":4,"maxReuseTimes":-1}`, bad: true},
+		{name: "invalid UDP policy", fields: `{"maxInnerConns":4,"xudpProxyUDP443":"invalid"}`, bad: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var config MultiplexConfig
+			if err := json.Unmarshal([]byte(tc.fields), &config); err != nil {
+				t.Fatal(err)
+			}
+			got, err := config.Build()
+			if (err != nil) != tc.bad || !proto.Equal(got, tc.want) {
+				t.Fatalf("Build() = %v, %v, want config %v, error %t", got, err, tc.want, tc.bad)
 			}
 		})
 	}
 }
 
+func TestOutboundMultiplexConfig(t *testing.T) {
+	tests := []struct {
+		name   string
+		legacy string
+		native string
+		want   *vless.Multiplex
+	}{
+		{name: "absent"},
+		{name: "legacy enabled", legacy: `{"enabled":true,"concurrency":16}`},
+		{name: "legacy disabled", legacy: `{"enabled":false}`},
+		{name: "legacy null", legacy: `null`},
+		{name: "legacy empty", legacy: `{}`},
+		{name: "legacy values are not decoded", legacy: `{"enabled":"ignored","concurrency":"ignored"}`},
+		{name: "empty native object", native: `{}`},
+		{name: "enabled flag alone does not create a pool", native: `{"enabled":true}`},
+		{
+			name: "positive maxInnerConns with old enabled flag", native: `{"maxInnerConns":4,"enabled":false}`,
+			want: &vless.Multiplex{MaxInnerConns: 4, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"},
+		},
+		{
+			name: "native XUDP only", native: `{"xudpMaxInnerConns":8}`,
+			want: &vless.Multiplex{XudpMaxInnerConns: 8, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "reject"},
+		},
+		{
+			name: "native options override legacy", legacy: `{"enabled":true,"concurrency":16}`,
+			native: `{"maxInnerConns":4,"xudpMaxInnerConns":8,"xudpProxyUDP443":"allow"}`,
+			want:   &vless.Multiplex{MaxInnerConns: 4, XudpMaxInnerConns: 8, MaxReuseTimes: 1024, XudpMaxReuseTimes: 1024, XudpProxyUDP443: "allow"},
+		},
+		{name: "empty native with legacy enabled", legacy: `{"enabled":true}`, native: `{}`},
+	}
+	for _, protoName := range []string{"vless", "vmess"} {
+		for _, tc := range tests {
+			t.Run(protoName+"/"+tc.name, func(t *testing.T) {
+				settings := `"address":"127.0.0.1","port":443,"id":"d19768cb-2891-4c3c-b45d-863f8fd64b6d"`
+				if protoName == "vless" {
+					settings += `,"encryption":"none"`
+				}
+				if tc.native != "" {
+					settings += `,"multiplex":` + tc.native
+				}
+				input := `{"protocol":"` + protoName + `","settings":{` + settings + `}`
+				if tc.legacy != "" {
+					input += `,"mux":` + tc.legacy
+				}
+
+				var config OutboundDetourConfig
+				if err := json.Unmarshal([]byte(input+"}"), &config); err != nil {
+					t.Fatal(err)
+				}
+				if got := string(config.LegacyMux); got != tc.legacy {
+					t.Errorf("legacy mux marker = %q, want %q", got, tc.legacy)
+				}
+				serialized, err := json.Marshal(config)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if hasMux := bytes.Contains(serialized, []byte(`"mux":`)); hasMux != (tc.legacy != "") {
+					t.Errorf("serialized config changed legacy mux presence: %s", serialized)
+				}
+				built, err := config.Build()
+				if err != nil {
+					t.Fatal(err)
+				}
+				proxyConfig, err := built.ProxySettings.GetInstance()
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := proxyConfig.(interface{ GetMultiplex() *vless.Multiplex }).GetMultiplex()
+				if !proto.Equal(got, tc.want) {
+					t.Errorf("multiplex = %v, want %v", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
 func TestConfig_Override(t *testing.T) {
+	legacyReverse := json.RawMessage(`{}`)
 	tests := []struct {
 		name string
 		orig *Config
@@ -217,7 +353,7 @@ func TestConfig_Override(t *testing.T) {
 				Policy:       &PolicyConfig{},
 				API:          &APIConfig{},
 				Stats:        &StatsConfig{},
-				Reverse:      &ReverseConfig{},
+				Reverse:      &legacyReverse,
 			},
 			"",
 			&Config{
@@ -227,7 +363,7 @@ func TestConfig_Override(t *testing.T) {
 				Policy:       &PolicyConfig{},
 				API:          &APIConfig{},
 				Stats:        &StatsConfig{},
-				Reverse:      &ReverseConfig{},
+				Reverse:      &legacyReverse,
 			},
 		},
 		{

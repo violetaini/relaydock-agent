@@ -22,13 +22,13 @@ import (
 
 	"golang.org/x/net/http2"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/routing"
+	xruntime "github.com/xtls/xray-core/core/runtime"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -87,8 +87,8 @@ func NewInboundHandler(ctx context.Context, config *InboundConfig) (*InboundHand
 		return nil, err
 	}
 
-	v := core.MustFromContext(ctx)
-	dispatcher := v.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+	instance := xruntime.MustFromContext(ctx)
+	dispatcher := instance.Dispatcher
 
 	var replays *auth.ReplayCache
 	var err error
@@ -941,10 +941,4 @@ func (c *virtualPacketConn) connectionContext(ctx context.Context, addr net.Addr
 	// Keep QUIC's lifetime but preserve the original Xray inbound tag, user and
 	// routing metadata even when a short-lived UDP association is replaced.
 	return inboundValueContext{Context: ctx, values: values}
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*InboundConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewInboundHandler(ctx, config.(*InboundConfig))
-	}))
 }

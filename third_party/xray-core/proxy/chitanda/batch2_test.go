@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/violetaini/chitanda/pkg/server"
-	"github.com/xtls/xray-core/transport/pipe"
+	"github.com/xtls/xray-core/common/pipe"
 )
 
 // TestUDPReplayAcrossAssociations verifies P1 issue 4:

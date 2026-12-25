@@ -6,10 +6,10 @@ import (
 	"github.com/violetaini/relaydock-agent/internal/constants"
 
 	"github.com/xtls/xray-core/app/proxyman/command"
+	"github.com/xtls/xray-core/common/log"
 	cnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/http"
@@ -49,8 +49,15 @@ func AddBlackholeOutbound(ctx context.Context, client command.HandlerServiceClie
 	cfg := outboundConfig(
 		tag,
 		senderSettings(),
-		serial.ToTypedMessage(&blackhole.Config{
-			Response: serial.ToTypedMessage(&blackhole.HTTPResponse{}),
+		serial.ToTypedMessage(&freedom.Config{
+			Firewall: []*freedom.FirewallConfig{
+				{
+					Action:   freedom.RuleAction_Block,
+					Delay:    &freedom.Range{},
+					LogLevel: log.Severity_Unknown.Enum(),
+					Reply:    &freedom.Reply{Type: "http"},
+				},
+			},
 		}),
 	)
 	_, err := client.AddOutbound(ctx, &command.AddOutboundRequest{Outbound: cfg})
@@ -67,9 +74,8 @@ func AddDNSOutbound(ctx context.Context, client command.HandlerServiceClient, ta
 		tag,
 		senderSettings(),
 		serial.ToTypedMessage(&dns.Config{
-			Server:     endpointCfg,
-			UserLevel:  0,
-			BlockTypes: []int32{1, 28},
+			RewriteServer: endpointCfg,
+			UserLevel:     0,
 		}),
 	)
 	_, err := client.AddOutbound(ctx, &command.AddOutboundRequest{Outbound: cfg})
@@ -146,12 +152,10 @@ func AddShadowsocks2022Outbound(ctx context.Context, client command.HandlerServi
 		tag,
 		senderSettings(),
 		serial.ToTypedMessage(&ss2022.ClientConfig{
-			Address:           cnetOrDomain("203.0.113.2"),
-			Port:              8389,
-			Method:            "2022-blake3-aes-256-gcm",
-			Key:               "clientkeybase64==",
-			UdpOverTcp:        true,
-			UdpOverTcpVersion: 2,
+			Address: cnetOrDomain("203.0.113.2"),
+			Port:    8389,
+			Method:  "2022-blake3-aes-256-gcm",
+			Key:     "clientkeybase64==",
 		}),
 	)
 	_, err := client.AddOutbound(ctx, &command.AddOutboundRequest{Outbound: cfg})
