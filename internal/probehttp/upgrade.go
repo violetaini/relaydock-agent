@@ -280,8 +280,6 @@ func downloadUpgradeFile(ctx context.Context, client *http.Client, fileURL, dstP
 	budget := 90 * time.Second
 	if strings.HasSuffix(fileURL, ".sig") {
 		budget = 12 * time.Second
-	} else if strings.HasPrefix(fileURL, "https://github.com/") {
-		budget = 40 * time.Second
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
