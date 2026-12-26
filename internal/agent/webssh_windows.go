@@ -38,6 +38,10 @@ func webSSHWorkerDiagnostic(string) (bool, string) {
 	return reason == "", reason
 }
 
+func webSSHOperatorEnabledCached(configPath string) bool {
+	return webSSHOperatorEnabled(configPath)
+}
+
 func webSSHOperatorEnabled(configPath string) bool {
 	if configPath == "" {
 		return false

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -40,11 +41,99 @@ func resolveTrustedExecutable(candidates ...string) string {
 	return ""
 }
 
+type webSSHFileMeta struct {
+	exists  bool
+	modUnix int64
+	size    int64
+	mode    os.FileMode
+	uid     uint32
+	ino     uint64
+}
+
+type webSSHPolicyCacheEntry struct {
+	enabledByDefault bool
+	dir              webSSHFileMeta
+	file             webSSHFileMeta
+	enabled          bool
+}
+
+type webSSHPolicyCache struct {
+	mu      sync.Mutex
+	entries map[string]webSSHPolicyCacheEntry
+}
+
+var defaultWebSSHPolicyCache = webSSHPolicyCache{
+	entries: make(map[string]webSSHPolicyCacheEntry),
+}
+
+func statWebSSHFileMeta(path string) (webSSHFileMeta, bool) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return webSSHFileMeta{exists: false}, true
+	}
+	if err != nil {
+		return webSSHFileMeta{}, false
+	}
+	meta := webSSHFileMeta{
+		exists:  true,
+		modUnix: info.ModTime().UnixNano(),
+		size:    info.Size(),
+		mode:    info.Mode(),
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		meta.uid = st.Uid
+		meta.ino = st.Ino
+	}
+	return meta, true
+}
+
+func (c *webSSHPolicyCache) read(path string, enabledByDefault bool) bool {
+	dirMeta, dirOK := statWebSSHFileMeta(filepath.Dir(path))
+	fileMeta, fileOK := statWebSSHFileMeta(path)
+	if dirOK && fileOK {
+		c.mu.Lock()
+		if entry, ok := c.entries[path]; ok &&
+			entry.enabledByDefault == enabledByDefault &&
+			entry.dir == dirMeta &&
+			entry.file == fileMeta {
+			enabled := entry.enabled
+			c.mu.Unlock()
+			return enabled
+		}
+		c.mu.Unlock()
+	}
+	enabled := readWebSSHPolicyWithDefault(path, enabledByDefault)
+	if dirOK && fileOK {
+		c.mu.Lock()
+		if c.entries == nil {
+			c.entries = make(map[string]webSSHPolicyCacheEntry)
+		}
+		c.entries[path] = webSSHPolicyCacheEntry{
+			enabledByDefault: enabledByDefault,
+			dir:              dirMeta,
+			file:             fileMeta,
+			enabled:          enabled,
+		}
+		c.mu.Unlock()
+	}
+	return enabled
+}
+
 func webSSHOperatorEnabled(string) bool {
 	if util.IsPortableAgent() {
 		return readWebSSHPolicyWithDefault(openWrtWebSSHPolicyPath, false)
 	}
 	return readWebSSHPolicy(webSSHPolicyPath)
+}
+
+// webSSHOperatorEnabledCached avoids reopening and YAML-parsing webssh.yaml on
+// every 2-second diagnostic tick when directory and file metadata are unchanged.
+// Session open and active-session checks still call uncached webSSHOperatorEnabled.
+func webSSHOperatorEnabledCached(string) bool {
+	if util.IsPortableAgent() {
+		return defaultWebSSHPolicyCache.read(openWrtWebSSHPolicyPath, false)
+	}
+	return defaultWebSSHPolicyCache.read(webSSHPolicyPath, true)
 }
 
 func readWebSSHPolicy(path string) bool {

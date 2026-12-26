@@ -75,7 +75,7 @@ func (c *Client) webSSHDiagnostic() (string, string) {
 	if ok, reason := webSSHWorkerDiagnostic(c.configPath); !ok {
 		return "unsupported", reason
 	}
-	if !webSSHOperatorEnabled(c.configPath) {
+	if !webSSHOperatorEnabledCached(c.configPath) {
 		if runtime.GOOS == "windows" {
 			return "disabled", "windows_local_policy_required"
 		}

@@ -27,8 +27,6 @@ import (
 	"github.com/violetaini/relaydock-agent/internal/config"
 	"github.com/violetaini/relaydock-agent/internal/constants"
 	"github.com/violetaini/relaydock-agent/internal/discovery"
-	"github.com/violetaini/relaydock-agent/internal/embedded"
-	"github.com/violetaini/relaydock-agent/internal/limiter"
 	"github.com/violetaini/relaydock-agent/internal/securechan"
 	"github.com/violetaini/relaydock-agent/internal/util"
 	"github.com/violetaini/relaydock-agent/internal/version"
@@ -87,7 +85,7 @@ type Client struct {
 	lastUserTrafficSnap map[string]int64
 
 	// 嵌入模式
-	embeddedXray *embedded.EmbeddedXray
+	embeddedXray embeddedXrayRef
 
 	// 伪装探针「真数据」采集状态(主控通过 config_update 下发开关 + ping 目标)。
 	// 只在总开关 + 各子开关开时采集对应项;probeMu 保护配置与最新 ping 结果。
@@ -712,7 +710,8 @@ func (c *Client) authenticate(conn *websocket.Conn) error {
 		"warp_installed":      warpInstalled,
 		"same_host_as_master": c.sameHostAsMaster(), // 主控同机 → 前端可显示「反代主控」入口
 		"agent_version":       version.Version,      // 主控经 WS auth 直接拿版本,不再反向 HTTP 拉 /api/child/system/info(端口隐身后仍可显示)
-		"xray_ready":          c.embeddedXray != nil && c.embeddedXray.IsRunning(),
+		"agent_edition":       version.Edition,
+		"xray_ready":          c.embeddedXrayRunning(),
 		"xray_mode":           c.config.XrayMode,    // 上报当前运行模式,主控据此校正 embedded→external 漂移
 		"probe_switch_detail": probeSwitchReason,
 		"os_name":             hostInfo.OSName,
@@ -996,7 +995,7 @@ func (c *Client) sendTrafficData(conn *websocket.Conn) error {
 
 	// external 模式 collectLocalMetrics 使用 Set(0) 重置计数器，需要重置快照基线；
 	// embedded 模式 CollectStats 使用 non-destructive Value() 累计读数，绝不能重置 eval 快照基线。
-	if c.embeddedXray == nil {
+	if !c.hasEmbeddedXray() {
 		c.lastUserTrafficSnap = nil
 		c.lastLimitEvalTime = now
 	}
@@ -1211,33 +1210,14 @@ func (c *Client) detectPublicIPv6() string {
 	return ""
 }
 
-// SetEmbeddedXray 设置嵌入模式的 Xray 实例。
-func (c *Client) SetEmbeddedXray(ex *embedded.EmbeddedXray) {
-	c.embeddedXray = ex
-	log.Printf("[Agent] Embedded Xray reference updated (non-nil=%v)", ex != nil)
-}
-
-// GetEmbeddedXray 返回嵌入模式的 Xray 实例。
-func (c *Client) GetEmbeddedXray() *embedded.EmbeddedXray {
-	return c.embeddedXray
-}
-
 // 采集本机 Xray 流量指标。
 func (c *Client) collectLocalMetrics() (*collector.XrayStats, error) {
 	if c.config.XrayMode == config.XrayModeProbe {
 		return &collector.XrayStats{}, nil
 	}
 	// 嵌入模式：直接从 stats.Manager 读取
-	if c.embeddedXray != nil {
-		stats := c.embeddedXray.CollectStats()
-		if stats != nil {
-			return stats, nil
-		}
-		return &collector.XrayStats{
-			Inbound:  make(map[string]collector.TrafficData),
-			Outbound: make(map[string]collector.TrafficData),
-			User:     make(map[string]collector.TrafficData),
-		}, nil
+	if stats, ok := c.collectEmbeddedStats(); ok {
+		return stats, nil
 	}
 
 	// 外部模式：通过 HTTP /debug/vars 拉取
@@ -1475,52 +1455,6 @@ func (c *Client) runHTTPReporterLoop(ctx context.Context) {
 	}
 }
 
-func (c *Client) attachEmbeddedTrafficPayload(payloadMap map[string]interface{}, stats *collector.XrayStats, now time.Time) {
-	if c.embeddedXray != nil {
-		onlineUsers := c.collectOnlineUsers()
-		if len(onlineUsers) > 0 {
-			payloadMap["online_users"] = onlineUsers
-		}
-
-		// 每 group 当前并发连接数(group="<user>|<物理节点ID>"),供主控聚合、用户视图展示。
-		if l := c.embeddedXray.GetLimiter(); l != nil {
-			if cc := l.ConnCountSnapshot(); len(cc) > 0 {
-				payloadMap["conn_counts"] = cc
-			}
-		}
-
-		if monitor := c.embeddedXray.GetSpeedMonitor(); monitor != nil && stats != nil {
-			userDeltas := make(map[string]int64, len(stats.User))
-			hadBaseline := c.lastTrafficUserSnap != nil && !c.lastTrafficTime.IsZero()
-			nextSnap := make(map[string]int64, len(stats.User))
-			for email, td := range stats.User {
-				total := td.Uplink + td.Downlink
-				nextSnap[email] = total
-				if hadBaseline {
-					prev := c.lastTrafficUserSnap[email]
-					delta := total - prev
-					if total < prev {
-						delta = total
-					}
-					if delta > 0 {
-						userDeltas[email] = delta
-					}
-				}
-			}
-			c.lastTrafficUserSnap = nextSnap
-
-			elapsed := now.Sub(c.lastTrafficTime)
-			if hadBaseline && elapsed > 0 && c.lastLimitEvalTime.IsZero() {
-				monitor.Evaluate(userDeltas, elapsed)
-			}
-			if speeds := monitor.GetUserSpeeds(); len(speeds) > 0 {
-				payloadMap["user_speeds"] = speeds
-			}
-		}
-	}
-	c.lastTrafficTime = now
-}
-
 // 通过 HTTP POST 发送流量数据。
 func (c *Client) sendTrafficHTTP(ctx context.Context) error {
 	stats, err := c.collectLocalMetrics()
@@ -1529,7 +1463,7 @@ func (c *Client) sendTrafficHTTP(ctx context.Context) error {
 	}
 
 	now := time.Now()
-	if c.embeddedXray == nil {
+	if !c.hasEmbeddedXray() {
 		c.lastUserTrafficSnap = nil
 		c.lastLimitEvalTime = now
 	}
@@ -1948,83 +1882,80 @@ func (c *Client) collectSpeed() (uploadSpeed, downloadSpeed int64) {
 	return uploadSpeed, downloadSpeed
 }
 
-// 基于流量快照评估自动限速规则（每个 speed tick 调用）。
-func (c *Client) evaluateSpeedLimits() {
-	if c.embeddedXray == nil {
-		return
-	}
-	monitor := c.embeddedXray.GetSpeedMonitor()
-	if monitor == nil {
-		return
-	}
-
-	now := time.Now()
-	snapshot := c.embeddedXray.SnapshotUserTraffic()
-	if snapshot == nil {
-		return
-	}
-
-	if c.lastLimitEvalTime.IsZero() || c.lastUserTrafficSnap == nil {
-		c.lastLimitEvalTime = now
-		c.lastUserTrafficSnap = snapshot
-		return
-	}
-
-	elapsed := now.Sub(c.lastLimitEvalTime)
-	if elapsed <= 0 {
-		return
-	}
-
-	userDeltas := make(map[string]int64, len(snapshot))
-	for email, total := range snapshot {
-		prev := c.lastUserTrafficSnap[email]
-		delta := total - prev
-		if delta > 0 {
-			userDeltas[email] = delta
-		}
-	}
-
-	c.lastLimitEvalTime = now
-	c.lastUserTrafficSnap = snapshot
-
-	monitor.Evaluate(userDeltas, elapsed)
-}
-
-// 从 /proc/net/dev 读取网卡统计。
+// 从 /proc/net/dev 读取网卡统计，避免逐行 Split/Fields 产生额外字符串分配。
 func readProcNetworkStats() (rxBytes, txBytes int64) {
 	data, err := os.ReadFile("/proc/net/dev")
 	if err != nil {
 		log.Printf("[Agent] Failed to read /proc/net/dev: %v", err)
 		return 0, 0
 	}
+	return parseProcNetworkStats(data)
+}
 
-	lines := strings.Split(string(data), "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) != 2 {
+func parseProcNetworkStats(data []byte) (rxBytes, txBytes int64) {
+	for len(data) > 0 {
+		line := data
+		if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
+			line = data[:nl]
+			data = data[nl+1:]
+		} else {
+			data = nil
+		}
+		colon := bytes.IndexByte(line, ':')
+		if colon < 0 {
 			continue
 		}
-
-		iface := strings.TrimSpace(parts[0])
-		if !isPhysicalInterface(iface) {
+		iface := bytes.TrimSpace(line[:colon])
+		if !isPhysicalInterfaceBytes(iface) {
 			continue
 		}
-
-		fields := strings.Fields(parts[1])
-		if len(fields) < 10 {
-			continue
+		rest := line[colon+1:]
+		var rx, tx int64
+		var okRX, okTX bool
+		fieldCount := 0
+		for len(rest) > 0 && fieldCount < 10 {
+			for len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t') {
+				rest = rest[1:]
+			}
+			if len(rest) == 0 || rest[0] == '\r' {
+				break
+			}
+			end := 0
+			for end < len(rest) && rest[end] != ' ' && rest[end] != '\t' && rest[end] != '\r' {
+				end++
+			}
+			if fieldCount == 0 {
+				rx, okRX = parseNonNegInt64Bytes(rest[:end])
+			} else if fieldCount == 8 {
+				tx, okTX = parseNonNegInt64Bytes(rest[:end])
+			}
+			fieldCount++
+			rest = rest[end:]
 		}
-
-		rx, err1 := strconv.ParseInt(fields[0], 10, 64)
-		tx, err2 := strconv.ParseInt(fields[8], 10, 64)
-		if err1 == nil && err2 == nil {
+		if fieldCount >= 10 && okRX && okTX {
 			rxBytes += rx
 			txBytes += tx
 		}
 	}
-
 	return rxBytes, txBytes
+}
+
+func parseNonNegInt64Bytes(b []byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var v int64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := int64(c - '0')
+		if v > (1<<63-1-d)/10 {
+			return 0, false
+		}
+		v = v*10 + d
+	}
+	return v, true
 }
 
 var virtualInterfacePrefixes = []string{
@@ -2036,6 +1967,15 @@ var virtualInterfacePrefixes = []string{
 func isPhysicalInterface(name string) bool {
 	for _, prefix := range virtualInterfacePrefixes {
 		if strings.HasPrefix(name, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func isPhysicalInterfaceBytes(name []byte) bool {
+	for _, prefix := range virtualInterfacePrefixes {
+		if len(name) >= len(prefix) && string(name[:len(prefix)]) == prefix {
 			return false
 		}
 	}
@@ -2094,16 +2034,6 @@ type WSDomainLatencyProbePayload struct {
 	RequestID string   `json:"request_id"`
 	Domains   []string `json:"domains"`
 	TimeoutMs int      `json:"timeout_ms"`
-}
-
-// WSLimiterConfigPayload 是主控端下发的限速配置。
-type WSLimiterConfigPayload struct {
-	InboundTag         string                        `json:"inbound_tag"`
-	NodeLimit          uint64                        `json:"node_limit"`
-	InboundSharedLimit bool                          `json:"inbound_shared_limit,omitempty"`
-	Users              []WSUserLimitInfo             `json:"users"`
-	WireGuardPeers     []WSWireGuardPeerUser         `json:"wireguard_peers,omitempty"`
-	AutoSpeedRules     []embedded.AutoSpeedLimitRule `json:"auto_speed_rules,omitempty"`
 }
 
 // WSUserLimitInfo 是单个用户的限速和连接数配置。
@@ -2387,109 +2317,6 @@ func (c *Client) HasProFeature(name string) bool {
 	return c.licenseStatus.HasFeature(name)
 }
 
-func (c *Client) handleLimiterConfig(payload WSLimiterConfigPayload) {
-	if !strings.EqualFold(c.config.XrayMode, "embedded") {
-		log.Printf("[Agent] Ignoring limiter_config: not in embedded mode")
-		return
-	}
-	if !c.HasProFeature("limiter") {
-		log.Printf("[Agent] Ignoring limiter_config: limiter feature not licensed")
-		return
-	}
-
-	users := make([]limiter.UserInfo, len(payload.Users))
-	for i, u := range payload.Users {
-		users[i] = limiter.UserInfo{
-			UID:         u.UID,
-			Email:       u.Email,
-			SpeedLimit:  u.SpeedLimit,
-			DeviceLimit: u.DeviceLimit,
-			ConnGroup:   u.ConnGroup,
-			Denied:      u.Denied,
-		}
-	}
-	wgPeers := make([]limiter.WireGuardPeerUser, len(payload.WireGuardPeers))
-	for i, p := range payload.WireGuardPeers {
-		wgPeers[i] = limiter.WireGuardPeerUser{
-			Address: p.Address,
-			Email:   p.Email,
-		}
-	}
-	snapshot := limiter.PersistentInboundSnapshot{
-		InboundTag:         payload.InboundTag,
-		NodeLimit:          payload.NodeLimit,
-		InboundSharedLimit: payload.InboundSharedLimit,
-		Users:              users,
-		WireGuardPeers:     wgPeers,
-	}
-	var runtimeLimiter *limiter.Limiter
-	var apply func() error
-	if c.embeddedXray != nil {
-		apply = func() error {
-			runtimeLimiter = c.embeddedXray.GetLimiter()
-			if runtimeLimiter == nil {
-				return fmt.Errorf("embedded limiter is not available")
-			}
-			runtimeLimiter.SyncInboundLimiterWithSharedLimit(payload.InboundTag, payload.NodeLimit, payload.InboundSharedLimit, users, wgPeers...)
-			return nil
-		}
-	}
-	if err := limiter.PersistAndApplyInboundSnapshot(snapshot, apply); err != nil {
-		log.Printf("[Agent] Refusing limiter_config with non-durable state: %v", err)
-		return
-	}
-	if runtimeLimiter == nil {
-		log.Printf("[Agent] Limiter state persisted for the next embedded Xray start")
-		return
-	}
-
-	if monitor := c.embeddedXray.GetSpeedMonitor(); monitor != nil {
-		monitor.SetLimiter(runtimeLimiter)
-		monitor.UpdateTagRules(payload.InboundTag, payload.AutoSpeedRules)
-		log.Printf("[Agent] Updated auto speed rules for inbound %s: %d rules", payload.InboundTag, len(payload.AutoSpeedRules))
-	}
-
-	// 日志包含每个用户的限速值,便于线上排查"为什么限速不生效"——
-	// 常见原因 1: master 端 SpeedLimitMbps 是 0; 常见原因 2: vision/splice 协议会绕开 RateWriter。
-	var userSpeeds []string
-	for _, u := range users {
-		userSpeeds = append(userSpeeds, fmt.Sprintf("%s=%dB/s", u.Email, u.SpeedLimit))
-	}
-	log.Printf("[Agent] Updated limiter for inbound %s: %d users, node_limit=%d, inbound_shared_limit=%v, per-user=[%s]",
-		payload.InboundTag, len(users), payload.NodeLimit, payload.InboundSharedLimit, strings.Join(userSpeeds, ","))
-}
-
-// 采集所有 inbound 的在线设备信息。
-func (c *Client) collectOnlineUsers() map[string][]string {
-	if c.embeddedXray == nil {
-		return nil
-	}
-	seen := make(map[string]map[string]struct{})
-	tags := c.embeddedXray.ListInbounds()
-	for _, tag := range tags {
-		users := c.embeddedXray.GetOnlineUsers(tag)
-		for email, ips := range users {
-			ipSet := seen[email]
-			if ipSet == nil {
-				ipSet = make(map[string]struct{}, len(ips))
-				seen[email] = ipSet
-			}
-			for _, ip := range ips {
-				ipSet[ip] = struct{}{}
-			}
-		}
-	}
-	result := make(map[string][]string, len(seen))
-	for email, ipSet := range seen {
-		ips := make([]string, 0, len(ipSet))
-		for ip := range ipSet {
-			ips = append(ips, ip)
-		}
-		result[email] = ips
-	}
-	return result
-}
-
 // 在本机探测域名延迟并回传结果。
 func (c *Client) handleDomainLatencyProbe(conn *websocket.Conn, payload WSDomainLatencyProbePayload) {
 	log.Printf("[Agent] Received domain_latency_probe: %d domains, timeout=%dms", len(payload.Domains), payload.TimeoutMs)
@@ -2673,8 +2500,8 @@ func (c *Client) sendScanResult(conn *websocket.Conn) {
 	xrayRunning := false
 	xrayVersion := ""
 
-	if c.config.XrayMode == "embedded" && c.embeddedXray != nil {
-		xrayRunning = c.embeddedXray.IsRunning()
+	if c.config.XrayMode == "embedded" && c.hasEmbeddedXray() {
+		xrayRunning = c.embeddedXrayRunning()
 	} else {
 		cmd := exec.Command("xray", "version")
 		if out, err := cmd.Output(); err == nil {
@@ -2706,7 +2533,7 @@ func (c *Client) sendScanResult(conn *websocket.Conn) {
 	// Phase 3B: 上报 limiter KickCounter(累计每个 email 被「踢最旧」的总次数,自 agent 启动起单调递增)
 	// 主控按 delta 算单周期增量,delta>0 触发 tg 通知。
 	// 老主控收到此字段直接忽略,无影响。
-	deviceKicks := limiter.SnapshotKickCounter()
+	deviceKicks := snapshotDeviceKicks()
 
 	payload, _ := json.Marshal(map[string]interface{}{
 		"xray_running": xrayRunning,

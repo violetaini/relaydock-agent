@@ -1,3 +1,5 @@
+//go:build !lite
+
 package main
 
 import (
@@ -17,6 +19,7 @@ import (
 )
 
 func runProbe(cfg *config.Config, configPath, readyFile string) {
+	setupMemoryLimitForMode(config.XrayModeProbe)
 	client := agent.NewClient(cfg)
 	client.SetConfigPath(configPath)
 	manageHandler := handler.NewManageHandler(cfg.Token, cfg.RestartMethod, cfg.RestartCommand)

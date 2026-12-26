@@ -40,6 +40,7 @@ jobs:
           for i in $(seq 1 40); do
             if gh release download "$TAG" --repo "${{ github.repository }}" --pattern 'relaydock-agent-*' --dir dist 2>/dev/null; then
               echo "第 $i 次尝试:资产已下载"
+              gh release download "$TAG" --repo "${{ github.repository }}" --pattern 'relaydock-probe-*' --dir dist 2>/dev/null || true
               break
             fi
             echo "第 $i 次尝试:资产还没就绪,等 15s 再试..."
@@ -78,7 +79,7 @@ jobs:
           R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
           BUCKET: ${{ secrets.R2_BUCKET }}
         run: |
-          for f in dist/relaydock-agent-*; do
+          for f in dist/relaydock-agent-* dist/relaydock-probe-*; do
             [ -f "$f" ] || continue
             name=$(basename "$f")
             aws s3 cp "$f" "s3://$BUCKET/$PROJECT/$name" \

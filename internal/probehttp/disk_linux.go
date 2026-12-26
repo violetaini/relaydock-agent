@@ -1,10 +1,10 @@
 //go:build linux
 
-package handler
+package probehttp
 
 import "golang.org/x/sys/unix"
 
-func availableBytesAt(dir string) (uint64, bool) {
+func AvailableBytesAt(dir string) (uint64, bool) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(dir, &st); err != nil {
 		return 0, false

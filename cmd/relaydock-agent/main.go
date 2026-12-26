@@ -1,3 +1,5 @@
+//go:build !lite
+
 package main
 
 import (
@@ -109,9 +111,19 @@ func indexByte(b []byte, c byte) int {
 }
 
 // setupMemoryLimit 给进程设内存软上限(GOMEMLIMIT 等价),让 GC 在接近上限时更激进回收。
-// 优先级:用户已设的 GOMEMLIMIT > RELAYDOCK_MEM_LIMIT_MB > embedded 模式按系统内存 75% 自动设。
+// 优先级:用户已设的 GOMEMLIMIT > RELAYDOCK_MEM_LIMIT_MB > 模式默认值(embedded 75% 系统内存, probe 24 MiB)。
 // external 模式 agent 内存很小,不自动设(避免无谓的 GC 压力)。
+const defaultProbeMemLimitBytes = 24 << 20
+
 func setupMemoryLimit(embedded bool) {
+	if embedded {
+		setupMemoryLimitForMode("embedded")
+		return
+	}
+	setupMemoryLimitForMode("external")
+}
+
+func setupMemoryLimitForMode(xrayMode string) {
 	// 用户已通过 GOMEMLIMIT 环境变量显式设置(runtime 启动时已生效)→ 尊重,不覆盖。
 	if debug.SetMemoryLimit(-1) != math.MaxInt64 {
 		return
@@ -123,14 +135,17 @@ func setupMemoryLimit(embedded bool) {
 			return
 		}
 	}
-	if !embedded {
-		return
-	}
-	total := readMemTotalBytes()
-	if total > 0 {
-		limit := total / 4 * 3 // 系统内存的 75%,留余量给系统/其他进程
-		debug.SetMemoryLimit(limit)
-		log.Printf("[Main] embedded 内存软上限 %d MiB (系统 %d MiB ×75%%)", limit>>20, total>>20)
+	switch xrayMode {
+	case config.XrayModeProbe:
+		debug.SetMemoryLimit(defaultProbeMemLimitBytes)
+		log.Printf("[Main] probe 内存软上限 %d MiB", defaultProbeMemLimitBytes>>20)
+	case "embedded":
+		total := readMemTotalBytes()
+		if total > 0 {
+			limit := total / 4 * 3 // 系统内存的 75%,留余量给系统/其他进程
+			debug.SetMemoryLimit(limit)
+			log.Printf("[Main] embedded 内存软上限 %d MiB (系统 %d MiB ×75%%)", limit>>20, total>>20)
+		}
 	}
 }
 

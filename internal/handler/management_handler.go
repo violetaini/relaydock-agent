@@ -31,6 +31,7 @@ import (
 	"github.com/violetaini/relaydock-agent/internal/discovery"
 	"github.com/violetaini/relaydock-agent/internal/embedded"
 	"github.com/violetaini/relaydock-agent/internal/limiter"
+	"github.com/violetaini/relaydock-agent/internal/probehttp"
 	"github.com/violetaini/relaydock-agent/internal/util"
 	"github.com/violetaini/relaydock-agent/internal/version"
 	"github.com/violetaini/relaydock-agent/internal/xrayctl"
@@ -2274,50 +2275,7 @@ func (h *ManageHandler) HandleSystemInfo(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	info := map[string]interface{}{
-		"success":       true,
-		"agent_version": version.Version, // 主控用这个对比 GitHub latest tag 决定是否提示升级
-		"capabilities": map[string]bool{
-			constants.CapabilityAgentUninstallV2:       h.supportsAgentUninstallV2(),
-			constants.CapabilityXrayVersionSelectV1:    !util.IsPortableAgent(),
-			constants.CapabilityXrayAuthorizationV2:    true,
-			constants.CapabilityWireGuardPeerUsersV1:   strings.EqualFold(h.xrayMode, "embedded"),
-			constants.CapabilityLimiterDeniedV1:        true,
-			constants.CapabilityForwardingSpeedLimitV1: strings.EqualFold(h.xrayMode, "embedded"),
-		},
-	}
-
-	if hostname, err := os.Hostname(); err == nil {
-		info["hostname"] = hostname
-	}
-
-	if data, err := os.ReadFile("/proc/uptime"); err == nil {
-		parts := strings.Fields(string(data))
-		if len(parts) > 0 {
-			info["uptime"] = parts[0]
-		}
-	}
-
-	if data, err := os.ReadFile("/proc/meminfo"); err == nil {
-		memInfo := make(map[string]string)
-		lines := strings.Split(string(data), "\n")
-		for _, line := range lines {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) == 2 {
-				key := strings.TrimSpace(parts[0])
-				value := strings.TrimSpace(parts[1])
-				if key == "MemTotal" || key == "MemFree" || key == "MemAvailable" {
-					memInfo[key] = value
-				}
-			}
-		}
-		info["memory"] = memInfo
-	}
-
-	if data, err := os.ReadFile("/proc/loadavg"); err == nil {
-		info["loadavg"] = strings.TrimSpace(string(data))
-	}
-
+	info := probehttp.BuildSystemInfo(h.xrayMode, h.supportsAgentUninstallV2())
 	writeJSON(w, http.StatusOK, info)
 }
 
@@ -7158,74 +7116,15 @@ func (h *ManageHandler) HandleNginxRemoveStream(w http.ResponseWriter, r *http.R
 }
 
 func defaultAgentUpgradeReleaseResolver(ctx context.Context, currentVersion string) (string, error) {
-	client := &http.Client{Timeout: agentUpgradeMetadataTimeout}
-	tag, apiErr := resolveAgentUpgradeRelease(ctx, client, agentLatestReleaseAPIURL, currentVersion)
-	if apiErr == nil {
-		return tag, nil
-	}
-	// If direct api.github.com fails (common on China/IPv6 OpenWrt routers), try release Atom feed through mirrors.
-	for _, mirror := range portableMetadataMirrors() {
-		feedURL := strings.TrimRight(mirror, "/") + "/https://github.com/violetaini/relaydock-agent/releases.atom"
-		if fallbackTag, err := resolveAgentUpgradeReleaseFromAtom(ctx, client, feedURL, currentVersion); err == nil {
-			return fallbackTag, nil
-		}
-	}
-	return "", apiErr
+	return probehttp.DefaultAgentUpgradeReleaseResolver(ctx, currentVersion)
 }
 
-// resolveAgentUpgradeRelease obtains an immutable GitHub release tag before an
-// upgrade starts. Both the metadata and versions are validated so a
-// missing or malformed response cannot turn into a replacement attempt.
 func resolveAgentUpgradeRelease(ctx context.Context, client *http.Client, releaseAPIURL, currentVersion string) (string, error) {
-	if client == nil {
-		return "", fmt.Errorf("release metadata client is unavailable")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releaseAPIURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("build release metadata request: %w", err)
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("fetch release metadata: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("release metadata returned HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, agentUpgradeMetadataMaxBytes))
-	if err != nil {
-		return "", fmt.Errorf("read release metadata: %w", err)
-	}
-	var release struct {
-		TagName string `json:"tag_name"`
-	}
-	if err := json.Unmarshal(body, &release); err != nil {
-		return "", fmt.Errorf("parse release metadata: %w", err)
-	}
-	latestVersion, err := version.NormalizeStable(release.TagName)
-	if err != nil {
-		return "", fmt.Errorf("invalid release tag: %w", err)
-	}
-	comparison, err := version.CompareStable(currentVersion, latestVersion)
-	if err != nil {
-		return "", fmt.Errorf("compare current and release versions: %w", err)
-	}
-	if comparison >= 0 {
-		return "", fmt.Errorf("refusing to replace current version %s with GitHub latest %s: target is not newer", currentVersion, latestVersion)
-	}
-	return "v" + latestVersion, nil
+	return probehttp.ResolveAgentUpgradeRelease(ctx, client, releaseAPIURL, currentVersion)
 }
 
 func resolveAgentSelfExecPath(preCapturedPath string) string {
-	path := strings.TrimSuffix(strings.TrimSpace(preCapturedPath), " (deleted)")
-	if path != "" {
-		return path
-	}
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		return strings.TrimSuffix(exe, " (deleted)")
-	}
-	return "/usr/local/bin/relaydock-agent"
+	return probehttp.ResolveAgentSelfExecPath(preCapturedPath)
 }
 
 func (h *ManageHandler) HandleAgentUpgradeStream(w http.ResponseWriter, r *http.Request) {
@@ -7239,7 +7138,7 @@ func (h *ManageHandler) HandleAgentUpgradeStream(w http.ResponseWriter, r *http.
 	}
 	resolver := h.agentUpgradeReleaseResolver
 	if resolver == nil {
-		resolver = defaultAgentUpgradeReleaseResolver
+		resolver = probehttp.DefaultAgentUpgradeReleaseResolver
 	}
 	// Keep metadata, downloads and installation inside the panel's five-minute RPC.
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Minute+30*time.Second)
@@ -7252,7 +7151,7 @@ func (h *ManageHandler) HandleAgentUpgradeStream(w http.ResponseWriter, r *http.
 		return
 	}
 	log.Printf("[Manage] Starting Agent upgrade (stream) to %s...", releaseTag)
-	h.streamSignedUpgrade(w, r, releaseTag)
+	probehttp.StreamSignedUpgrade(w, r, releaseTag)
 }
 
 // someoneWillRestartAgent 判断当前 agent 退出后是否有外部 supervisor 会自动拉起新进程。
