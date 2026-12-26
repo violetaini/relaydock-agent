@@ -19,6 +19,7 @@ import (
 	"github.com/violetaini/relaydock-agent/internal/agent"
 	"github.com/violetaini/relaydock-agent/internal/config"
 	"github.com/violetaini/relaydock-agent/internal/probehttp"
+	"github.com/violetaini/relaydock-agent/internal/selfupdate"
 	"github.com/violetaini/relaydock-agent/internal/util"
 	"github.com/violetaini/relaydock-agent/internal/version"
 )
@@ -41,14 +42,28 @@ func setupLiteMemoryLimit() {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "__supports-probe" {
+		return
+	}
 	if len(os.Args) == 2 && os.Args[1] == "__version" {
 		fmt.Println(version.Version)
 		return
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "__verify-update" {
+		if len(os.Args) != 4 {
+			fmt.Fprintln(os.Stderr, "usage: relaydock-agent __verify-update <binary> <sig>")
+			os.Exit(2)
+		}
+		if err := selfupdate.VerifyFile(os.Args[2], os.Args[3]); err != nil {
+			fmt.Fprintln(os.Stderr, "verify failed:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 
 	configPath := flag.String("config", "", "Path to config file (YAML)")
 	configPathShort := flag.String("c", "", "Path to config file (YAML, shorthand)")
-	portable := flag.Bool("portable", false, "Run as a portable probe")
+	portable := flag.Bool("portable", runtime.GOOS == "windows", "Run as a portable probe")
 	readyFile := flag.String("ready-file", "", "Optional readiness marker file")
 	showVersion := flag.Bool("version", false, "Show version")
 	flag.Parse()
