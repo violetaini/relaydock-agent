@@ -13,6 +13,9 @@ import (
 )
 
 func AuthenticateBearer(r *http.Request, expectedToken string) bool {
+	if r.Header.Get("X-WS-RPC") == "1" && r.RemoteAddr == "ws-rpc" {
+		return true
+	}
 	if expectedToken == "" {
 		return false
 	}
